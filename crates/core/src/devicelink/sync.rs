@@ -39,6 +39,9 @@ struct Peer {
     /// None until the user answered "share with this device?".
     #[serde(default)]
     share: Option<bool>,
+    /// None until the user toggled "Sync library" for this device.
+    #[serde(default)]
+    library: Option<bool>,
     /// The newest play (unix secs) received from this device.
     #[serde(default)]
     plays_since: i64,
@@ -46,10 +49,11 @@ struct Peer {
 
 /// What an online device said in its last hello.
 #[derive(Debug, Clone, Copy)]
-struct Heard {
-    history: bool,
-    searches: bool,
-    theme: bool,
+pub(super) struct Heard {
+    pub(super) history: bool,
+    pub(super) searches: bool,
+    pub(super) theme: bool,
+    pub(super) library: bool,
 }
 
 #[derive(Default)]
@@ -62,10 +66,12 @@ pub(super) struct SyncState {
     /// The UI's recent searches (`{items, removed, cleared_at_ms}`) and look, as last pushed.
     searches: Option<Value>,
     look: Option<Value>,
+    /// In-flight multi-chunk `sync_library_playlist` transfers keyed by `(from, sync_id, updated_at_ms)`.
+    pub(super) playlist_chunks: HashMap<(String, String, i64), super::library::PlaylistChunkBuffer>,
 }
 
 impl LinkSession {
-    fn sync(&self) -> std::sync::MutexGuard<'_, SyncState> {
+    pub(super) fn sync(&self) -> std::sync::MutexGuard<'_, SyncState> {
         self.sync.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -83,6 +89,10 @@ impl LinkSession {
 
     fn sharing(&self, id: &str) -> bool {
         self.peers().get(id).and_then(|p| p.share) == Some(true)
+    }
+
+    pub(super) fn sharing_library(&self, id: &str) -> bool {
+        self.peers().get(id).and_then(|p| p.library) == Some(true)
     }
 
     pub(super) fn match_theme(&self) -> bool {
@@ -112,7 +122,7 @@ impl LinkSession {
     }
 
     /// Online devices whose last hello said `wants`, and that this desktop shares with if `shared`.
-    fn listeners(&self, wants: fn(&Heard) -> bool, shared: bool) -> Vec<String> {
+    pub(super) fn listeners(&self, wants: fn(&Heard) -> bool, shared: bool) -> Vec<String> {
         let online = self.online();
         let heard: Vec<String> = {
             let s = self.sync();
@@ -121,19 +131,30 @@ impl LinkSession {
         heard.into_iter().filter(|id| !shared || self.sharing(id)).collect()
     }
 
-    fn send_to(&self, to: &str, action: Value) {
+    pub(super) fn send_to(&self, to: &str, action: Value) {
         self.lock().send(ClientMessage::Remote { action, to: Some(to.to_string()) });
     }
 
-    /// For the UI's snapshot: this device's answer per device, whether each one's last hello
-    /// said it shares history back (absent until it said hello), and who is waiting on an answer.
+    /// For the UI's snapshot: this device's answer per device for history/searches and library,
+    /// whether each one's last hello said it shares back (absent until it said hello), and who is
+    /// waiting on an answer.
+    #[allow(clippy::type_complexity)]
     pub(super) fn sync_view(
         &self,
-    ) -> (HashMap<String, Option<bool>>, HashMap<String, bool>, Option<String>) {
-        let shares = self.peers().into_iter().map(|(id, p)| (id, p.share)).collect();
+    ) -> (
+        HashMap<String, Option<bool>>,
+        HashMap<String, bool>,
+        HashMap<String, Option<bool>>,
+        HashMap<String, bool>,
+        Option<String>,
+    ) {
+        let all = self.peers();
+        let shares = all.iter().map(|(id, p)| (id.clone(), p.share)).collect();
+        let lib_shares = all.iter().map(|(id, p)| (id.clone(), p.library)).collect();
         let s = self.sync();
         let theirs = s.heard.iter().map(|(id, h)| (id.clone(), h.history)).collect();
-        (shares, theirs, s.prompt.clone())
+        let lib_theirs = s.heard.iter().map(|(id, h)| (id.clone(), h.library)).collect();
+        (shares, theirs, lib_shares, lib_theirs, s.prompt.clone())
     }
 
     /// Back in the room: the others say hello again and say what they share.
@@ -141,6 +162,7 @@ impl LinkSession {
         let mut s = self.sync();
         s.heard.clear();
         s.sent_up_to.clear();
+        s.playlist_chunks.clear();
     }
 
     /// The link is gone: nothing is owed to its devices any more. The mirrors stay, the UI pushed
@@ -171,6 +193,7 @@ impl LinkSession {
     pub(super) fn sync_hello(&self, to: &str, reply: bool) {
         let peer = self.peers().remove(to).unwrap_or_default();
         let share = peer.share == Some(true);
+        let library = peer.library == Some(true);
         self.send_to(
             to,
             json!({
@@ -179,6 +202,7 @@ impl LinkSession {
                 "reply": reply,
                 "history": share,
                 "searches": share,
+                "library": library,
                 "theme": self.match_theme(),
                 "plays_since": peer.plays_since,
             }),
@@ -189,14 +213,17 @@ impl LinkSession {
     pub(super) fn on_sync(&self, from: &str, a: &Value) {
         let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
         let since = a.get("plays_since").and_then(Value::as_i64).unwrap_or(0);
-        let share = self.peers().get(from).and_then(|p| p.share);
+        let peer = self.peers().get(from).cloned().unwrap_or_default();
+        let share = peer.share;
         let sharing = share == Some(true);
+        let sharing_lib = peer.library == Some(true);
         match a.get("kind").and_then(Value::as_str).unwrap_or("") {
             "sync_hello" => {
                 let h = Heard {
                     history: flag("history"),
                     searches: flag("searches"),
                     theme: flag("theme"),
+                    library: flag("library"),
                 };
                 {
                     let mut s = self.sync();
@@ -216,6 +243,9 @@ impl LinkSession {
                 if sharing && h.searches {
                     self.send_searches(from);
                 }
+                if sharing_lib && h.library {
+                    self.send_library(from);
+                }
                 if h.theme {
                     self.send_theme(from);
                 }
@@ -229,6 +259,8 @@ impl LinkSession {
             "sync_searches" if sharing => {
                 let _ = self.app.emit("link-sync-searches", a);
             }
+            "sync_library_items" if sharing_lib => self.receive_library_items(a),
+            "sync_library_playlist" if sharing_lib => self.receive_library_playlist(from, a),
             "sync_theme" if self.match_theme() => {
                 let at = a.get("at_ms").and_then(Value::as_i64).unwrap_or(0);
                 let newer = {
@@ -318,6 +350,16 @@ impl LinkSession {
         self.emit_state();
     }
 
+    /// Toggle optional library synchronisation for one linked device pair.
+    /// Both devices must turn this on before any library data moves between them.
+    pub fn sync_set_library_sharing(&self, id: &str, on: bool) {
+        self.update_peer(id, |p| p.library = Some(on));
+        if self.online().iter().any(|o| o == id) {
+            self.sync_hello(id, on);
+        }
+        self.emit_state();
+    }
+
     pub fn sync_set_match_theme(&self, on: bool) {
         self.db.set_setting(MATCH_THEME, if on { "true" } else { "false" });
         // Switched on, the other device's look wins: this one counts as the oldest.
@@ -387,14 +429,15 @@ impl LinkSession {
 }
 
 /// A YouTube video id as the wire may carry one: never a local file's path.
-fn video_id_ok(id: &str) -> bool {
+pub(super) fn video_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// One of our plays as the wire carries it. The artists are the linked ones, or the plain credit.
-fn play_to_wire(played_at: i64, secs: i64, song_json: &str) -> Option<Value> {
+/// Serialize a stored `SongItem` JSON string into the wire song object shared by `sync_plays`
+/// and `sync_library_playlist`.
+pub(super) fn song_to_wire(song_json: &str) -> Option<Value> {
     let s: SongItem = serde_json::from_str(song_json).ok()?;
     if !video_id_ok(&s.video_id) {
         return None;
@@ -431,15 +474,12 @@ fn play_to_wire(played_at: i64, secs: i64, song_json: &str) -> Option<Value> {
     if let Some(t) = s.thumbnail {
         song["thumbnail"] = t.into();
     }
-    Some(json!({ "played_at": played_at, "secs": secs, "song": song }))
+    Some(song)
 }
 
-/// A play from another device as `(video_id, played_at, secs, song_json)`, or None when it carries
-/// no YouTube id or start time.
-fn play_from_wire(p: &Value) -> Option<(String, i64, i64, String)> {
-    let song = p.get("song")?;
+/// Deserialize a wire song object into `(video_id, song_json)`.
+pub(super) fn song_from_wire(song: &Value) -> Option<(String, String)> {
     let id = song.get("id")?.as_str()?.trim();
-    let played_at = p.get("played_at")?.as_i64().filter(|t| *t > 0)?;
     if !video_id_ok(id) {
         return None;
     }
@@ -475,8 +515,23 @@ fn play_from_wire(p: &Value) -> Option<(String, i64, i64, String)> {
         is_video: song.get("video").and_then(Value::as_bool).unwrap_or(false),
         ..Default::default()
     };
+    Some((item.video_id.clone(), serde_json::to_string(&item).ok()?))
+}
+
+/// One of our plays as the wire carries it. The artists are the linked ones, or the plain credit.
+fn play_to_wire(played_at: i64, secs: i64, song_json: &str) -> Option<Value> {
+    let song = song_to_wire(song_json)?;
+    Some(json!({ "played_at": played_at, "secs": secs, "song": song }))
+}
+
+/// A play from another device as `(video_id, played_at, secs, song_json)`, or None when it carries
+/// no YouTube id or start time.
+fn play_from_wire(p: &Value) -> Option<(String, i64, i64, String)> {
+    let song = p.get("song")?;
+    let played_at = p.get("played_at")?.as_i64().filter(|t| *t > 0)?;
+    let (id, song_json) = song_from_wire(song)?;
     let secs = p.get("secs").and_then(Value::as_i64).unwrap_or(0).max(0);
-    Some((item.video_id.clone(), played_at, secs, serde_json::to_string(&item).ok()?))
+    Some((id, played_at, secs, song_json))
 }
 
 #[cfg(test)]
@@ -571,7 +626,7 @@ mod tests {
             inner.room.users = others.iter().map(user).collect();
         }
         for id in others {
-            let heard = Heard { history: false, searches: false, theme: true };
+            let heard = Heard { history: false, searches: false, theme: true, library: false };
             link.sync().heard.insert(id.to_string(), heard);
         }
         (link, seen, rx)

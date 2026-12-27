@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::db::Db;
 use crate::listentogether::{backoff_delay, connect_ws, shareable, stored_url, DEFAULT_SERVER};
 
+mod library;
 mod sync;
 
 /// What the player has to do for the link. Drained by the bridge task in `lib.rs`.
@@ -576,7 +577,7 @@ impl LinkSession {
         } else {
             "connecting"
         };
-        let (shares, theirs, prompt) = self.sync_view();
+        let (shares, theirs, lib_shares, lib_theirs, prompt) = self.sync_view();
         let devices: Vec<_> = inner
             .room
             .users
@@ -591,6 +592,9 @@ impl LinkSession {
                     "share": shares.get(&u.user_id).copied().flatten(),
                     // Its last hello's history flag; null until it said hello.
                     "theyShare": theirs.get(&u.user_id).copied(),
+                    "shareLibrary": lib_shares.get(&u.user_id).copied().flatten(),
+                    // Its last hello's library flag; null until it said hello.
+                    "theyShareLibrary": lib_theirs.get(&u.user_id).copied(),
                     "lastSeen": (!u.is_connected).then(|| inner.seen.get(&u.user_id)).flatten(),
                 })
             })

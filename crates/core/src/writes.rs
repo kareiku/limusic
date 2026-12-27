@@ -251,10 +251,14 @@ pub async fn move_in_playlist(
             .map(|(r, before)| Ok((row(r)?, before.as_ref().map(row).transpose()?)))
             .collect::<Result<Vec<_>, String>>()?;
         let key = local_key(playlist_id)?;
-        return state
+        let res = state
             .db
             .move_local_playlist_tracks(key, &rows, crate::db::now_secs())
             .map_err(db_err);
+        if res.is_ok() {
+            state.link.sync_library_changed();
+        }
+        return res;
     }
     let client = editable_playlist(state, playlist_id)?;
     state.it.playlist_move_many(client, playlist_id, moves).await.map_err(|e| e.to_string())
@@ -267,7 +271,9 @@ pub fn remove_local_rows(
     rows: &[i64],
 ) -> Result<(), String> {
     let key = local_key(playlist_id)?;
-    state.db.remove_local_playlist_tracks(key, rows, crate::db::now_secs()).map_err(db_err)
+    state.db.remove_local_playlist_tracks(key, rows, crate::db::now_secs()).map_err(db_err)?;
+    state.link.sync_library_changed();
+    Ok(())
 }
 
 /// What a track keeps once it is in a playlist: the song, none of the context it was added from
@@ -296,7 +302,12 @@ pub fn add_to_local_playlist(
             Ok((song.video_id, json))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    state.db.add_local_playlist_tracks(key, &rows, crate::db::now_secs()).map_err(db_err)
+    let added =
+        state.db.add_local_playlist_tracks(key, &rows, crate::db::now_secs()).map_err(db_err)?;
+    if added.contains(&true) {
+        state.link.sync_library_changed();
+    }
+    Ok(added)
 }
 
 /// What the collaboration calls reject with, codes like [`NOT_EDITABLE`]: YouTube wouldn't open the
@@ -319,6 +330,7 @@ pub async fn create_playlist(
             return Err("Give the playlist a name.".into());
         }
         let id = state.db.create_local_playlist(title, crate::db::now_secs()).map_err(db_err)?;
+        state.link.sync_library_changed();
         return Ok(format!("{LOCAL_PLAYLIST_PREFIX}{id}"));
     }
     let client = require_login(state)?;
@@ -435,10 +447,12 @@ pub async fn edit_playlist_details(
             return Err("Give the playlist a name.".into());
         }
         let key = local_key(playlist_id)?;
-        return state
+        state
             .db
             .edit_local_playlist(key, name, description, crate::db::now_secs())
-            .map_err(db_err);
+            .map_err(db_err)?;
+        state.link.sync_library_changed();
+        return Ok(());
     }
     if privacy.is_some_and(|p| !matches!(p, "PUBLIC" | "UNLISTED" | "PRIVATE")) {
         return Err(format!("Unknown playlist privacy {privacy:?}."));
@@ -466,6 +480,7 @@ pub async fn delete_playlist(state: &Arc<AppState>, playlist_id: &str) -> Result
             state.db.delete_setting(&cover_key(playlist_id));
         }
         state.db.delete_setting(&import_source_key(playlist_id));
+        state.link.sync_library_changed();
         return Ok(());
     }
     let client = editable_playlist(state, playlist_id)?;

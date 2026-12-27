@@ -308,7 +308,9 @@ pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Libra
     let here = library.read(cx).saved.iter().any(|s| s.id == card.id);
     let local = !account || (here && !save);
     if local {
-        limusic_core::saved::set(&st.db, &card, save);
+        if limusic_core::saved::set(&st.db, &card, save) {
+            st.link.sync_library_changed();
+        }
     }
     // What changed, to undo: the card added, or the library's own row taken out and where it was
     // (a home card can carry another subtitle).
@@ -346,7 +348,9 @@ pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Libra
             Err(e) => {
                 let db = nav::state(cx).db.clone();
                 if local {
-                    limusic_core::saved::set(&db, &card, true);
+                    if limusic_core::saved::set(&db, &card, true) {
+                        nav::state(cx).link.sync_library_changed();
+                    }
                 }
                 library.update(cx, |l, cx| {
                     if local {

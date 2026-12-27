@@ -1756,6 +1756,92 @@ impl Db {
         tx.commit()
     }
 
+    /// Every local playlist with its `updated_at` unix timestamp (for device-link library sync).
+    pub fn local_playlists_with_times(&self) -> Vec<(LocalPlaylist, i64)> {
+        let conn = self.0.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.id, p.title, p.description,
+                    (SELECT COUNT(*) FROM local_playlist_tracks t WHERE t.playlist_id = p.id),
+                    (SELECT song_json FROM local_playlist_tracks t WHERE t.playlist_id = p.id
+                     ORDER BY t.pos, t.id LIMIT 1),
+                    p.updated_at
+             FROM local_playlists p
+             ORDER BY p.updated_at DESC, p.id DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    LocalPlaylist {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        description: r.get(2)?,
+                        count: r.get(3)?,
+                        first_song: r.get(4)?,
+                    },
+                    r.get(5)?,
+                ))
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    /// Replace a local playlist's metadata and shareable (non-`LOCAL:`) tracks atomically,
+    /// preserving any local-file tracks the playlist already holds on this machine.
+    pub fn sync_replace_local_playlist(
+        &self,
+        id: i64,
+        title: &str,
+        description: &str,
+        shareable_songs: &[(String, String)],
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE local_playlists SET title = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![title, description, now, id],
+        )?;
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let local_rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT video_id, song_json, added_at FROM local_playlist_tracks \
+                 WHERE playlist_id = ?1 AND video_id LIKE 'LOCAL:%' ORDER BY pos, id",
+            )?;
+            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [id])?;
+        let mut pos = 0i64;
+        for (video_id, json) in shareable_songs {
+            if video_id.starts_with("LOCAL:") {
+                continue;
+            }
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, now, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        for (video_id, json, added_at) in local_rows {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, added_at, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        tx.commit()
+    }
+
     // --- local music library (local.rs) -------------------------------------------------------
 
     /// Every known file with its recorded mtime — the scanner re-reads tags only where it differs.

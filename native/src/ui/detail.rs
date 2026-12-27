@@ -1527,6 +1527,7 @@ impl DetailPage {
                 Ok(()) => {
                     this.subscribed = Some(next);
                     if !next && limusic_core::saved::set(&this.state.db, &card, false) {
+                        this.state.link.sync_library_changed();
                         let db = this.state.db.clone();
                         cx.global::<nav::Ui>().library.clone().update(cx, |l, cx| {
                             // Its row in Artists goes at the next load, unless the songs keep it.

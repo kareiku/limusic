@@ -870,14 +870,16 @@ impl DevicesPage {
         let lit = is_player && l.playing() && online;
         let share = d["share"].as_bool() == Some(true);
         let off_there = share && d["theyShare"].as_bool() == Some(false);
+        let share_lib = d["shareLibrary"].as_bool() == Some(true);
+        let off_lib_there = share_lib && d["theyShareLibrary"].as_bool() == Some(false);
         let dot = if online { primary } else { muted.opacity(0.4) };
         let strip = is_player.then(|| track_song(&l.snap["track"])).flatten().map(|song| {
             let line =
                 t(if l.playing() { "settings.devices.playing" } else { "settings.devices.paused" });
             song_strip(&song, line, cx)
         });
-        let (unlink_id, unlink_name, target, share_id) =
-            (id.clone(), name.clone(), id.clone(), id.clone());
+        let (unlink_id, unlink_name, target, share_id, share_lib_id) =
+            (id.clone(), name.clone(), id.clone(), id.clone(), id.clone());
         let page = cx.entity().downgrade();
         let more = button(ElementId::Name(format!("dev-more-{id}").into()))
             .custom(ghost(muted, cx))
@@ -955,6 +957,41 @@ impl DevicesPage {
                             .flex_none()
                             .on_click(move |&on, _, cx| {
                                 nav::state(cx).link.sync_set_sharing(&share_id, on)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_3()
+                    .ml(px(52.))
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(t("settings.devices.share_library")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(t("settings.devices.share_library_hint")),
+                            )
+                            .when(off_lib_there, |d| {
+                                d.child(
+                                    div().mt_1().text_xs().font_weight(FontWeight::MEDIUM).child(
+                                        tf("settings.devices.share_off_there", &[("name", &name)]),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        Switch::new(ElementId::Name(format!("dev-share-lib-{id}").into()))
+                            .checked(share_lib)
+                            .flex_none()
+                            .on_click(move |&on, _, cx| {
+                                nav::state(cx).link.sync_set_library_sharing(&share_lib_id, on)
                             }),
                     ),
             )

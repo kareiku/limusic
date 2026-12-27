@@ -49,8 +49,21 @@ pub fn on_event(name: &str, v: &Value, cx: &mut App) {
     match name {
         "link-sync-searches" => recent::arrived(v, cx),
         "link-sync-theme" => put_on(v, cx),
+        "link-sync-library" => refresh_library(cx),
         _ => {}
     }
+}
+
+fn refresh_library(cx: &mut App) {
+    let st = nav::state(cx);
+    let saved = limusic_core::saved::list(&st.db);
+    let local = crate::model::local_playlists(&st);
+    cx.global::<nav::Ui>().library.clone().update(cx, |l, cx| {
+        l.saved = saved;
+        l.merge_saved();
+        l.set_local(local);
+        cx.notify();
+    });
 }
 
 /// Wear another device's look, in one draw.
