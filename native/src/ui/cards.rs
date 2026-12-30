@@ -270,7 +270,10 @@ fn library_button(item: &BrowseItem, cx: &App) -> Option<StripButton> {
     }
     let library = cx.global::<nav::Ui>().library.clone();
     let lib = library.read(cx);
-    let here = lib.saved.iter().any(|s| s.id == item.id);
+    let here = lib
+        .saved
+        .iter()
+        .any(|s| s.kind == item.kind && limusic_core::saved::same_id(item.kind, &s.id, &item.id));
     let owned = !here
         && st.it.is_logged_in()
         && (item.id == LIKED_MUSIC_ID
@@ -305,7 +308,11 @@ fn library_button(item: &BrowseItem, cx: &App) -> Option<StripButton> {
 pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Library>, cx: &mut App) {
     let st = nav::state(cx);
     let account = st.it.is_logged_in();
-    let here = library.read(cx).saved.iter().any(|s| s.id == card.id);
+    let here = library
+        .read(cx)
+        .saved
+        .iter()
+        .any(|s| s.kind == card.kind && limusic_core::saved::same_id(card.kind, &s.id, &card.id));
     let local = !account || (here && !save);
     if local {
         if limusic_core::saved::set(&st.db, &card, save) {
@@ -318,7 +325,10 @@ pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Libra
         if local {
             l.saved = limusic_core::saved::list(&st.db);
         }
-        let at = l.list_mut(card.kind).iter().position(|i| i.id == card.id);
+        let at = l
+            .list_mut(card.kind)
+            .iter()
+            .position(|i| limusic_core::saved::same_id(card.kind, &i.id, &card.id));
         let added = save && at.is_none();
         if added && local {
             l.merge_saved();
@@ -358,12 +368,14 @@ pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Libra
                     }
                     let list = l.list_mut(card.kind);
                     if added {
-                        list.retain(|i| i.id != card.id);
+                        list.retain(|i| !limusic_core::saved::same_id(card.kind, &i.id, &card.id));
                     }
                     // Not over a save made since, which already put it back.
-                    if let Some((at, row)) =
-                        removed.filter(|_| !list.iter().any(|i| i.id == card.id))
-                    {
+                    if let Some((at, row)) = removed.filter(|_| {
+                        !list
+                            .iter()
+                            .any(|i| limusic_core::saved::same_id(card.kind, &i.id, &card.id))
+                    }) {
                         list.insert(at.min(list.len()), row);
                     }
                     cx.notify();

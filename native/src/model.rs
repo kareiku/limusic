@@ -553,7 +553,7 @@ impl Library {
             "artist" => &self.artists,
             _ => &self.playlists,
         };
-        list.iter().any(|i| i.id == item.id)
+        list.iter().any(|i| limusic_core::saved::same_id(item.kind, &i.id, &item.id))
     }
 
     /// Songs went into or out of a playlist in this list: move its count by `delta`
@@ -621,12 +621,34 @@ impl Library {
             let list = self.list_mut(kind);
             let fresh: Vec<_> = saved
                 .iter()
-                .filter(|s| s.kind == kind && !list.iter().any(|i| i.id == s.id))
+                .filter(|s| {
+                    s.kind == kind
+                        && !list.iter().any(|i| limusic_core::saved::same_id(kind, &i.id, &s.id))
+                })
                 .cloned()
                 .collect();
             let at = list.iter().take_while(|p| p.id == ON_REPEAT_ID || is_local(&p.id)).count();
             list.splice(at..at, fresh);
         }
+    }
+
+    /// Replace `self.saved` from local SQLite, pruning cards that disappeared and adding new ones.
+    pub fn sync_saved(&mut self, fresh: Vec<innertube::BrowseItem>) {
+        let old_saved = std::mem::take(&mut self.saved);
+        for old in old_saved {
+            let still_here = fresh.iter().any(|f| {
+                f.kind == old.kind && limusic_core::saved::same_id(old.kind, &f.id, &old.id)
+            });
+            if !still_here {
+                self.list_mut(old.kind).retain(|i| {
+                    i.id == ON_REPEAT_ID
+                        || is_local(&i.id)
+                        || !limusic_core::saved::same_id(old.kind, &i.id, &old.id)
+                });
+            }
+        }
+        self.saved = fresh;
+        self.merge_saved();
     }
 
     /// A playlist made on the account, before a reload says so: YouTube's library list takes a

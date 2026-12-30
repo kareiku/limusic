@@ -548,8 +548,11 @@ impl LinkSession {
                         true
                     };
                     if apply_remove {
-                        if let Some(pos) = pos {
-                            list.remove(pos);
+                        let before = list.len();
+                        list.retain(|item| {
+                            !(item.kind == kind && canonical_id(item.kind, &item.id) == canon)
+                        });
+                        if list.len() != before {
                             saved_changed = true;
                         }
                         if ledger.items.remove(&key).is_some() {

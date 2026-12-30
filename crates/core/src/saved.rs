@@ -24,6 +24,15 @@ fn parsed(stored: Option<&str>) -> Vec<BrowseItem> {
     stored.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
 }
 
+/// Whether two library item IDs refer to the same entry (`VL` prefix stripped for playlists).
+pub fn same_id(kind: &str, a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let trimmed = s.trim();
+        if kind == "playlist" { trimmed.strip_prefix("VL").unwrap_or(trimmed) } else { trimmed }
+    };
+    norm(a) == norm(b)
+}
+
 /// Saves `item` on this machine or takes it out. Whether that changed anything.
 pub fn set(db: &Db, item: &BrowseItem, save: bool) -> bool {
     if item.id.is_empty() || !savable(item.kind) {
@@ -32,10 +41,13 @@ pub fn set(db: &Db, item: &BrowseItem, save: bool) -> bool {
     let mut changed = false;
     let kept = db.update_setting(KEY, |stored| {
         let mut list = parsed(stored);
-        let at = list.iter().position(|i| i.id == item.id);
+        let at =
+            list.iter().position(|i| i.kind == item.kind && same_id(item.kind, &i.id, &item.id));
         match (save, at) {
             (true, None) => list.insert(0, BrowseItem { play_count: None, ..item.clone() }),
-            (false, Some(at)) => drop(list.remove(at)),
+            (false, Some(_)) => {
+                list.retain(|i| !(i.kind == item.kind && same_id(item.kind, &i.id, &item.id)));
+            }
             _ => return None,
         }
         changed = true;
@@ -70,5 +82,24 @@ mod tests {
         assert!(set(&db, &card("album", "a"), false));
         assert!(!set(&db, &card("album", "a"), false));
         assert_eq!(list(&db).len(), 1);
+    }
+
+    #[test]
+    fn playlists_match_with_or_without_vl_prefix() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        assert!(same_id("playlist", "VLPL123", "PL123"));
+        assert!(!same_id("album", "VLMPREb_1", "MPREb_1"));
+        assert!(set(&db, &card("playlist", "PL123"), true));
+        assert!(!set(&db, &card("playlist", "VLPL123"), true), "already saved under bare id");
+        assert!(set(&db, &card("playlist", "VLPL123"), false));
+        assert!(list(&db).is_empty());
+        // Duplicate legacy VL + bare entries are both removed together.
+        let dup = serde_json::json!([
+            { "kind": "playlist", "id": "PL9", "title": "PL9" },
+            { "kind": "playlist", "id": "VLPL9", "title": "VLPL9" },
+        ]);
+        db.set_setting(KEY, &dup.to_string());
+        assert!(set(&db, &card("playlist", "PL9"), false));
+        assert!(list(&db).is_empty());
     }
 }

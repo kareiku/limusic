@@ -60,11 +60,11 @@ fn refresh_library(cx: &mut App) {
     let saved = limusic_core::saved::list(&st.db);
     let local = crate::model::local_playlists(&st);
     cx.global::<nav::Ui>().library.clone().update(cx, |l, cx| {
-        l.saved = saved;
-        l.merge_saved();
+        l.sync_saved(saved);
         l.set_local(local);
         cx.notify();
     });
+    super::rating::reindex(cx);
 }
 
 /// Wear another device's look, in one draw.

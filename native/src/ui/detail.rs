@@ -2325,7 +2325,7 @@ impl DetailPage {
             let library = cx.global::<nav::Ui>().library.clone();
             let on = match account {
                 true => subscribed,
-                false => library.read(cx).saved.iter().any(|s| s.id == *id),
+                false => library.read(cx).saved.iter().any(|s| s.kind == "artist" && s.id == *id),
             };
             let tip = match (account, on) {
                 (true, true) => "artist.unsubscribe",
