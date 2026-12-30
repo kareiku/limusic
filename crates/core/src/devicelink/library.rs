@@ -131,15 +131,14 @@ fn save_ledger(db: &Db, ledger: &LibraryLedger) {
     }
 }
 
-/// Reconcile local saved items (`native_saved`) and local playlists against the ledger.
-/// Returns `true` if the ledger changed and was persisted.
-pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
+fn reconcile_saved_in_mem(
+    local_items: &[BrowseItem],
+    ledger: &mut LibraryLedger,
+    now: i64,
+) -> bool {
     let mut changed = false;
-
-    // 1. Saved items (albums, artists, playlists).
-    let local_items = saved::list(db);
     let mut present_keys = HashSet::new();
-    for item in &local_items {
+    for item in local_items {
         if !saved::savable(item.kind) || !id_ok(&canonical_id(item.kind, &item.id)) {
             continue;
         }
@@ -165,6 +164,14 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
         }
     }
     trim_tombstones(&mut ledger.removed);
+    changed
+}
+
+/// Reconcile local saved items (`native_saved`) and local playlists against the ledger.
+/// Returns `true` if the ledger changed and was persisted.
+pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
+    let local_items = saved::list(db);
+    let mut changed = reconcile_saved_in_mem(&local_items, ledger, now);
 
     // 2. Local playlists.
     let playlists = db.local_playlists_with_times();
@@ -227,9 +234,12 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
 }
 
 fn build_item_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
-    let local_items = saved::list(db);
+    build_item_messages_from(&saved::list(db), ledger)
+}
+
+fn build_item_messages_from(local_items: &[BrowseItem], ledger: &LibraryLedger) -> Vec<Value> {
     let mut items_wire = Vec::new();
-    for item in &local_items {
+    for item in local_items {
         if !saved::savable(item.kind) {
             continue;
         }
@@ -488,97 +498,113 @@ impl LinkSession {
     pub(super) fn receive_library_items(&self, from: &str, a: &Value) {
         let (db_changed, relay_msgs) = {
             let _held = self.sync();
-            let mut ledger = load_ledger(&self.db);
-            reconcile(&self.db, &mut ledger, now_ms());
-            let mut ledger_changed = false;
+            let now = now_ms();
             let mut saved_changed = false;
-            let mut list = saved::list(&self.db);
+            let mut relay = None;
+            if self
+                .db
+                .update_two_settings(saved::KEY, LIBRARY_LEDGER, |raw_s, raw_l| {
+                    let mut list: Vec<BrowseItem> =
+                        raw_s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                    let mut ledger: LibraryLedger =
+                        raw_l.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                    let mut ledger_changed = reconcile_saved_in_mem(&list, &mut ledger, now);
 
-            if let Some(items) = a.get("items").and_then(Value::as_array) {
-                for raw in items {
-                    let Some((kind, canon, item, at_ms)) = browse_item_from_wire(raw) else {
-                        continue;
-                    };
-                    let key = item_key(&kind, &canon);
-                    let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
-                    let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
-                    let exists = find_saved_index(&list, &kind, &canon).is_some();
-                    // Keep added if never tombstoned, already present, or at/after the tombstone.
-                    let accept =
-                        (!exists && local_removed == 0) || exists || at_ms >= local_removed;
-                    if accept {
-                        if !exists {
-                            list.insert(0, item);
-                            saved_changed = true;
-                        }
-                        let next_ts = local_saved.max(at_ms);
-                        if ledger.items.get(&key).copied() != Some(next_ts) {
-                            ledger.items.insert(key.clone(), next_ts);
-                            ledger_changed = true;
-                        }
-                        if ledger.removed.remove(&key).is_some() {
-                            ledger_changed = true;
+                    if let Some(items) = a.get("items").and_then(Value::as_array) {
+                        for raw in items {
+                            let Some((kind, canon, item, at_ms)) = browse_item_from_wire(raw)
+                            else {
+                                continue;
+                            };
+                            let key = item_key(&kind, &canon);
+                            let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
+                            let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
+                            let exists = find_saved_index(&list, &kind, &canon).is_some();
+                            // Keep added if never tombstoned, already present, or at/after tombstone.
+                            let accept =
+                                (!exists && local_removed == 0) || exists || at_ms >= local_removed;
+                            if accept {
+                                if !exists {
+                                    list.insert(0, item);
+                                    saved_changed = true;
+                                }
+                                let next_ts = local_saved.max(at_ms);
+                                if ledger.items.get(&key).copied() != Some(next_ts) {
+                                    ledger.items.insert(key.clone(), next_ts);
+                                    ledger_changed = true;
+                                }
+                                if ledger.removed.remove(&key).is_some() {
+                                    ledger_changed = true;
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            if let Some(removed) = a.get("removed").and_then(Value::as_array) {
-                for raw in removed {
-                    let Some(kind) = raw.get("kind").and_then(Value::as_str) else { continue };
-                    let Some(raw_id) = raw.get("id").and_then(Value::as_str) else { continue };
-                    let Some(at_ms) = raw.get("at_ms").and_then(Value::as_i64).filter(|t| *t > 0)
-                    else {
-                        continue;
-                    };
-                    if !saved::savable(kind) {
-                        continue;
-                    }
-                    let canon = canonical_id(kind, raw_id);
-                    if !id_ok(&canon) {
-                        continue;
-                    }
-                    let key = item_key(kind, &canon);
-                    let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
-                    let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
-                    let pos = find_saved_index(&list, kind, &canon);
-                    let apply_remove = if pos.is_some() || local_saved > 0 {
-                        at_ms > local_saved
-                    } else {
-                        true
-                    };
-                    if apply_remove {
-                        let before = list.len();
-                        list.retain(|item| {
-                            !(item.kind == kind && canonical_id(item.kind, &item.id) == canon)
-                        });
-                        if list.len() != before {
-                            saved_changed = true;
+                    if let Some(removed) = a.get("removed").and_then(Value::as_array) {
+                        for raw in removed {
+                            let Some(kind) = raw.get("kind").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let Some(raw_id) = raw.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let Some(at_ms) =
+                                raw.get("at_ms").and_then(Value::as_i64).filter(|t| *t > 0)
+                            else {
+                                continue;
+                            };
+                            if !saved::savable(kind) {
+                                continue;
+                            }
+                            let canon = canonical_id(kind, raw_id);
+                            if !id_ok(&canon) {
+                                continue;
+                            }
+                            let key = item_key(kind, &canon);
+                            let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
+                            let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
+                            let exists = find_saved_index(&list, kind, &canon).is_some();
+                            let apply_remove =
+                                if exists || local_saved > 0 { at_ms > local_saved } else { true };
+                            if apply_remove {
+                                let before = list.len();
+                                list.retain(|item| {
+                                    !(item.kind == kind
+                                        && canonical_id(item.kind, &item.id) == canon)
+                                });
+                                if list.len() != before {
+                                    saved_changed = true;
+                                }
+                                if ledger.items.remove(&key).is_some() {
+                                    ledger_changed = true;
+                                }
+                                let next_ts = local_removed.max(at_ms);
+                                if ledger.removed.get(&key).copied() != Some(next_ts) {
+                                    ledger.removed.insert(key, next_ts);
+                                    ledger_changed = true;
+                                }
+                            }
                         }
-                        if ledger.items.remove(&key).is_some() {
-                            ledger_changed = true;
-                        }
-                        let next_ts = local_removed.max(at_ms);
-                        if ledger.removed.get(&key).copied() != Some(next_ts) {
-                            ledger.removed.insert(key, next_ts);
-                            ledger_changed = true;
-                        }
                     }
-                }
-            }
 
-            if saved_changed {
-                if let Ok(json) = serde_json::to_string(&list) {
-                    self.db.set_setting(saved::KEY, &json);
-                }
+                    if ledger_changed {
+                        trim_tombstones(&mut ledger.removed);
+                    }
+                    if saved_changed || ledger_changed {
+                        relay = Some(build_item_messages_from(&list, &ledger));
+                    }
+                    let new_saved =
+                        saved_changed.then(|| serde_json::to_string(&list).ok()).flatten();
+                    let new_ledger =
+                        ledger_changed.then(|| serde_json::to_string(&ledger).ok()).flatten();
+                    (new_saved, new_ledger)
+                })
+                .is_err()
+            {
+                (false, None)
+            } else {
+                (saved_changed, relay)
             }
-            if ledger_changed {
-                trim_tombstones(&mut ledger.removed);
-                save_ledger(&self.db, &ledger);
-            }
-            let relay = (saved_changed || ledger_changed)
-                .then(|| build_item_messages(&self.db, &ledger));
-            (saved_changed, relay)
         };
         if db_changed {
             let _ = self.app.emit("link-sync-library", json!({}));
@@ -688,10 +714,6 @@ impl LinkSession {
                 return;
             }
             if is_delete {
-                let mut removed = false;
-                if let Some(lid) = local_meta.local_id {
-                    removed = self.db.delete_local_playlist(lid).is_ok();
-                }
                 ledger.playlists.insert(
                     sync_id.clone(),
                     PlaylistMeta {
@@ -701,35 +723,41 @@ impl LinkSession {
                         hash: String::new(),
                     },
                 );
-                save_ledger(&self.db, &ledger);
+                let Ok(ledger_json) = serde_json::to_string(&ledger) else { return };
+                let Ok(removed) = self.db.sync_delete_local_playlist_with_ledger(
+                    local_meta.local_id,
+                    LIBRARY_LEDGER,
+                    &ledger_json,
+                ) else {
+                    return;
+                };
                 let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
                 (removed, relay)
             } else {
                 let now_s = (updated_at_ms / 1000).max(1);
-                let lid = match local_meta.local_id {
-                    Some(existing) if self.db.local_playlist(existing).is_some() => existing,
-                    _ => match self.db.create_local_playlist(final_title, now_s) {
-                        Ok(id) => id,
-                        Err(_) => return,
-                    },
-                };
-                if self
-                    .db
-                    .sync_replace_local_playlist(lid, final_title, &description, &parsed, now_s)
-                    .is_err()
-                {
-                    return;
-                }
-                ledger.playlists.insert(
-                    sync_id.clone(),
-                    PlaylistMeta {
-                        local_id: Some(lid),
-                        updated_at_ms,
-                        deleted_at_ms: 0,
-                        hash: remote_hash,
+                let upserted = self.db.sync_upsert_local_playlist_with_ledger(
+                    local_meta.local_id,
+                    final_title,
+                    &description,
+                    &parsed,
+                    now_s,
+                    LIBRARY_LEDGER,
+                    |lid| {
+                        ledger.playlists.insert(
+                            sync_id.clone(),
+                            PlaylistMeta {
+                                local_id: Some(lid),
+                                updated_at_ms,
+                                deleted_at_ms: 0,
+                                hash: remote_hash,
+                            },
+                        );
+                        serde_json::to_string(&ledger).ok()
                     },
                 );
-                save_ledger(&self.db, &ledger);
+                if upserted.is_err() {
+                    return;
+                }
                 let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
                 (true, relay)
             }

@@ -548,6 +548,40 @@ impl Db {
         Ok(())
     }
 
+    /// Read-modify-write two settings in one SQLite transaction so concurrent writers cannot
+    /// clobber each other or leave the pair half-updated on crash.
+    pub(crate) fn update_two_settings(
+        &self,
+        key_a: &str,
+        key_b: &str,
+        f: impl FnOnce(Option<&str>, Option<&str>) -> (Option<String>, Option<String>),
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let old_a: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key_a], |r| r.get(0))
+            .optional()?;
+        let old_b: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key_b], |r| r.get(0))
+            .optional()?;
+        let (new_a, new_b) = f(old_a.as_deref(), old_b.as_deref());
+        if let Some(val) = new_a {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![key_a, val],
+            )?;
+        }
+        if let Some(val) = new_b {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![key_b, val],
+            )?;
+        }
+        tx.commit()
+    }
+
     /// Every setting whose key starts with `prefix`, as `(key, value)`.
     pub fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
         let conn = self.0.lock().unwrap();
@@ -1840,6 +1874,128 @@ impl Db {
             }
         }
         tx.commit()
+    }
+
+    /// Create or replace a synced local playlist (preserving `LOCAL:` tracks) and persist the
+    /// library sync ledger in one SQLite transaction so a crash cannot duplicate the playlist.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_upsert_local_playlist_with_ledger(
+        &self,
+        existing_id: Option<i64>,
+        title: &str,
+        description: &str,
+        shareable_songs: &[(String, String)],
+        now: i64,
+        ledger_key: &str,
+        make_ledger: impl FnOnce(i64) -> Option<String>,
+    ) -> rusqlite::Result<i64> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = match existing_id {
+            Some(eid) => {
+                let updated = tx.execute(
+                    "UPDATE local_playlists SET title = ?1, description = ?2, updated_at = ?3 \
+                     WHERE id = ?4",
+                    rusqlite::params![title, description, now, eid],
+                )?;
+                if updated > 0 {
+                    eid
+                } else {
+                    tx.execute(
+                        "INSERT INTO local_playlists(title, description, created_at, updated_at) \
+                         VALUES(?1, ?2, ?3, ?3)",
+                        rusqlite::params![title, description, now],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO local_playlists(title, description, created_at, updated_at) \
+                     VALUES(?1, ?2, ?3, ?3)",
+                    rusqlite::params![title, description, now],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        let local_rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT video_id, song_json, added_at FROM local_playlist_tracks \
+                 WHERE playlist_id = ?1 AND video_id LIKE 'LOCAL:%' ORDER BY pos, id",
+            )?;
+            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [id])?;
+        let mut pos = 0i64;
+        for (video_id, json) in shareable_songs {
+            if video_id.starts_with("LOCAL:") {
+                continue;
+            }
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, now, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        for (video_id, json, added_at) in local_rows {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, added_at, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        if let Some(ledger_json) = make_ledger(id) {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![ledger_key, ledger_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Delete a synced local playlist (if present) and persist its tombstone in the library sync
+    /// ledger in one SQLite transaction.
+    pub(crate) fn sync_delete_local_playlist_with_ledger(
+        &self,
+        id: Option<i64>,
+        ledger_key: &str,
+        ledger_json: &str,
+    ) -> rusqlite::Result<bool> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut removed = false;
+        if let Some(lid) = id {
+            tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [lid])?;
+            let n = tx.execute("DELETE FROM local_playlists WHERE id = ?1", [lid])?;
+            let gone = format!("{}{lid}", crate::state::LOCAL_PLAYLIST_PREFIX);
+            crate::recents::forget_in(&tx, &gone)?;
+            crate::shortcuts::forget_in(&tx, &gone)?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![crate::pages::cover_key(&gone)],
+            )?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![crate::pages::import_source_key(&gone)],
+            )?;
+            removed = n > 0;
+        }
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![ledger_key, ledger_json],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     // --- local music library (local.rs) -------------------------------------------------------
