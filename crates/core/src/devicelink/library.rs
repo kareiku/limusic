@@ -150,8 +150,8 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
             ledger.items.insert(key, ts);
             changed = true;
         } else if !ledger.items.contains_key(&key) {
-            // Initial seed: timestamp 1 so initial sync unions libraries and real removals win.
-            ledger.items.insert(key, 1);
+            // Seed with the current epoch so new saves beat older offline removals.
+            ledger.items.insert(key, now.max(1));
             changed = true;
         }
     }
@@ -174,7 +174,7 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
         .filter_map(|(sid, meta)| meta.local_id.map(|lid| (lid, sid.clone())))
         .collect();
     let mut seen_sync_ids = HashSet::new();
-    for (p, updated_at_secs) in playlists {
+    for (p, _updated_at_secs) in playlists {
         let tracks = db.local_playlist_tracks(p.id);
         let shareable_ids: Vec<String> = tracks
             .iter()
@@ -202,7 +202,7 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
                 sync_id,
                 PlaylistMeta {
                     local_id: Some(p.id),
-                    updated_at_ms: (updated_at_secs.saturating_mul(1000)).max(1),
+                    updated_at_ms: now.max(1),
                     deleted_at_ms: 0,
                     hash,
                 },
@@ -296,17 +296,61 @@ fn build_item_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
     msgs
 }
 
-fn build_playlist_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
-    let mut msgs = Vec::new();
-    for (sync_id, meta) in &ledger.playlists {
-        if let Some(local_id) = meta.local_id {
-            let Some(p) = db.local_playlist(local_id) else { continue };
-            let tracks: Vec<Value> = db
-                .local_playlist_tracks(local_id)
-                .into_iter()
-                .filter_map(|(_, json, _)| song_to_wire(&json))
-                .collect();
-            if tracks.is_empty() {
+/// Integrity-first, then epoch conflict rule for local playlists.
+/// Matches Android `shouldApplyRemotePlaylist` in `LibrarySyncWire.kt`.
+fn should_apply_remote_playlist(
+    local_updated: i64,
+    local_deleted: i64,
+    local_hash: &str,
+    remote_updated: i64,
+    remote_deleted: i64,
+    remote_hash: &str,
+) -> bool {
+    let remote_ts = remote_updated.max(remote_deleted);
+    if remote_ts <= 0 {
+        return false;
+    }
+    let local_ts = local_updated.max(local_deleted);
+    if local_ts == 0 || remote_ts > local_ts {
+        return true;
+    }
+    if remote_ts < local_ts {
+        return false;
+    }
+    let remote_del = remote_deleted > remote_updated;
+    let local_del = local_deleted > local_updated;
+    if remote_del != local_del {
+        return !remote_del;
+    }
+    if remote_del {
+        return false;
+    }
+    remote_hash > local_hash
+}
+
+fn push_playlist_messages(db: &Db, sync_id: &str, meta: &PlaylistMeta, msgs: &mut Vec<Value>) {
+    if let Some(local_id) = meta.local_id {
+        let Some(p) = db.local_playlist(local_id) else { return };
+        let tracks: Vec<Value> = db
+            .local_playlist_tracks(local_id)
+            .into_iter()
+            .filter_map(|(_, json, _)| song_to_wire(&json))
+            .collect();
+        if tracks.is_empty() {
+            msgs.push(json!({
+                "kind": "sync_library_playlist",
+                "sync_id": sync_id,
+                "title": p.title,
+                "description": p.description,
+                "updated_at_ms": meta.updated_at_ms,
+                "deleted_at_ms": 0,
+                "chunk": 0,
+                "chunks": 1,
+                "tracks": [],
+            }));
+        } else {
+            let total_chunks = tracks.len().div_ceil(PLAYLIST_CHUNK);
+            for (chunk_idx, slice) in tracks.chunks(PLAYLIST_CHUNK).enumerate() {
                 msgs.push(json!({
                     "kind": "sync_library_playlist",
                     "sync_id": sync_id,
@@ -314,38 +358,40 @@ fn build_playlist_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
                     "description": p.description,
                     "updated_at_ms": meta.updated_at_ms,
                     "deleted_at_ms": 0,
-                    "chunk": 0,
-                    "chunks": 1,
-                    "tracks": [],
+                    "chunk": chunk_idx,
+                    "chunks": total_chunks,
+                    "tracks": slice,
                 }));
-            } else {
-                let total_chunks = tracks.len().div_ceil(PLAYLIST_CHUNK);
-                for (chunk_idx, slice) in tracks.chunks(PLAYLIST_CHUNK).enumerate() {
-                    msgs.push(json!({
-                        "kind": "sync_library_playlist",
-                        "sync_id": sync_id,
-                        "title": p.title,
-                        "description": p.description,
-                        "updated_at_ms": meta.updated_at_ms,
-                        "deleted_at_ms": 0,
-                        "chunk": chunk_idx,
-                        "chunks": total_chunks,
-                        "tracks": slice,
-                    }));
-                }
             }
-        } else if meta.deleted_at_ms > 0 {
-            msgs.push(json!({
-                "kind": "sync_library_playlist",
-                "sync_id": sync_id,
-                "title": "",
-                "description": "",
-                "updated_at_ms": meta.updated_at_ms,
-                "deleted_at_ms": meta.deleted_at_ms,
-                "chunk": 0,
-                "chunks": 1,
-                "tracks": [],
-            }));
+        }
+    } else if meta.deleted_at_ms > 0 {
+        msgs.push(json!({
+            "kind": "sync_library_playlist",
+            "sync_id": sync_id,
+            "title": "",
+            "description": "",
+            "updated_at_ms": meta.updated_at_ms,
+            "deleted_at_ms": meta.deleted_at_ms,
+            "chunk": 0,
+            "chunks": 1,
+            "tracks": [],
+        }));
+    }
+}
+
+fn build_playlist_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
+    let mut msgs = Vec::new();
+    for (sync_id, meta) in &ledger.playlists {
+        push_playlist_messages(db, sync_id, meta, &mut msgs);
+    }
+    msgs
+}
+
+fn build_playlist_messages_for(db: &Db, ledger: &LibraryLedger, sync_ids: &[&str]) -> Vec<Value> {
+    let mut msgs = Vec::new();
+    for &sync_id in sync_ids {
+        if let Some(meta) = ledger.playlists.get(sync_id) {
+            push_playlist_messages(db, sync_id, meta, &mut msgs);
         }
     }
     msgs
@@ -390,6 +436,14 @@ fn browse_item_from_wire(v: &Value) -> Option<(String, String, BrowseItem, i64)>
 }
 
 impl LinkSession {
+    /// Seed the library ledger once at startup so pre-existing items get epoch timestamps
+    /// before any offline removal happens.
+    pub fn seed_library(&self) {
+        let _held = self.sync();
+        let mut ledger = load_ledger(&self.db);
+        reconcile(&self.db, &mut ledger, now_ms());
+    }
+
     /// Push the full reconciled library to one peer (called after mutual opt-in).
     pub(super) fn send_library(&self, to: &str) {
         let msgs = {
@@ -429,8 +483,10 @@ impl LinkSession {
     }
 
     /// Merge incoming `sync_library_items` into `native_saved` and the ledger.
-    pub(super) fn receive_library_items(&self, a: &Value) {
-        let db_changed = {
+    /// Integrity-first, then epoch: adds for items not tombstoned (or newer/equal to tombstone)
+    /// are kept; removals only drop items when strictly newer than the local save epoch.
+    pub(super) fn receive_library_items(&self, from: &str, a: &Value) {
+        let (db_changed, relay_msgs) = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
             reconcile(&self.db, &mut ledger, now_ms());
@@ -447,7 +503,10 @@ impl LinkSession {
                     let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
                     let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
                     let exists = find_saved_index(&list, &kind, &canon).is_some();
-                    if at_ms >= local_removed && (!exists || at_ms > local_saved) {
+                    // Keep added if never tombstoned, already present, or at/after the tombstone.
+                    let accept =
+                        (!exists && local_removed == 0) || exists || at_ms >= local_removed;
+                    if accept {
                         if !exists {
                             list.insert(0, item);
                             saved_changed = true;
@@ -482,8 +541,14 @@ impl LinkSession {
                     let key = item_key(kind, &canon);
                     let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
                     let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
-                    if at_ms > local_saved {
-                        if let Some(pos) = find_saved_index(&list, kind, &canon) {
+                    let pos = find_saved_index(&list, kind, &canon);
+                    let apply_remove = if pos.is_some() || local_saved > 0 {
+                        at_ms > local_saved
+                    } else {
+                        true
+                    };
+                    if apply_remove {
+                        if let Some(pos) = pos {
                             list.remove(pos);
                             saved_changed = true;
                         }
@@ -508,10 +573,24 @@ impl LinkSession {
                 trim_tombstones(&mut ledger.removed);
                 save_ledger(&self.db, &ledger);
             }
-            saved_changed
+            let relay = (saved_changed || ledger_changed)
+                .then(|| build_item_messages(&self.db, &ledger));
+            (saved_changed, relay)
         };
         if db_changed {
             let _ = self.app.emit("link-sync-library", json!({}));
+        }
+        if let Some(msgs) = relay_msgs {
+            let targets: Vec<String> = self
+                .listeners(|h| h.library, false)
+                .into_iter()
+                .filter(|id| id != from && self.sharing_library(id))
+                .collect();
+            for to in targets {
+                for m in &msgs {
+                    self.send_to(&to, m.clone());
+                }
+            }
         }
     }
 
@@ -577,22 +656,41 @@ impl LinkSession {
 
         let Some((title, description, raw_tracks)) = assembled else { return };
 
-        let db_changed = {
+        let (db_changed, relay_msgs) = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
             reconcile(&self.db, &mut ledger, now_ms());
             let local_meta = ledger.playlists.get(&sync_id).cloned().unwrap_or_default();
-            let local_ts = local_meta.updated_at_ms.max(local_meta.deleted_at_ms);
-            if remote_ts <= local_ts {
+            let is_delete = deleted_at_ms > updated_at_ms;
+            let (final_title, parsed, remote_hash) = if is_delete {
+                ("Synced playlist", Vec::new(), String::new())
+            } else {
+                let clean_title = title.trim();
+                let final_title =
+                    if clean_title.is_empty() { "Synced playlist" } else { clean_title };
+                let parsed: Vec<(String, String)> =
+                    raw_tracks.iter().filter_map(song_from_wire).collect();
+                let ids: Vec<String> = parsed.iter().map(|(id, _)| id.clone()).collect();
+                let hash = playlist_hash(final_title, &description, &ids);
+                (final_title, parsed, hash)
+            };
+            if !should_apply_remote_playlist(
+                local_meta.updated_at_ms,
+                local_meta.deleted_at_ms,
+                &local_meta.hash,
+                updated_at_ms,
+                deleted_at_ms,
+                &remote_hash,
+            ) {
                 return;
             }
-            if deleted_at_ms > updated_at_ms {
+            if is_delete {
                 let mut removed = false;
                 if let Some(lid) = local_meta.local_id {
                     removed = self.db.delete_local_playlist(lid).is_ok();
                 }
                 ledger.playlists.insert(
-                    sync_id,
+                    sync_id.clone(),
                     PlaylistMeta {
                         local_id: None,
                         updated_at_ms,
@@ -601,14 +699,9 @@ impl LinkSession {
                     },
                 );
                 save_ledger(&self.db, &ledger);
-                removed
+                let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
+                (removed, relay)
             } else {
-                let clean_title = title.trim();
-                let final_title =
-                    if clean_title.is_empty() { "Synced playlist" } else { clean_title };
-                let parsed: Vec<(String, String)> =
-                    raw_tracks.iter().filter_map(song_from_wire).collect();
-                let ids: Vec<String> = parsed.iter().map(|(id, _)| id.clone()).collect();
                 let now_s = (updated_at_ms / 1000).max(1);
                 let lid = match local_meta.local_id {
                     Some(existing) if self.db.local_playlist(existing).is_some() => existing,
@@ -624,22 +717,34 @@ impl LinkSession {
                 {
                     return;
                 }
-                let hash = playlist_hash(final_title, &description, &ids);
                 ledger.playlists.insert(
-                    sync_id,
+                    sync_id.clone(),
                     PlaylistMeta {
                         local_id: Some(lid),
                         updated_at_ms,
                         deleted_at_ms: 0,
-                        hash,
+                        hash: remote_hash,
                     },
                 );
                 save_ledger(&self.db, &ledger);
-                true
+                let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
+                (true, relay)
             }
         };
         if db_changed {
             let _ = self.app.emit("link-sync-library", json!({}));
+        }
+        if !relay_msgs.is_empty() {
+            let targets: Vec<String> = self
+                .listeners(|h| h.library, false)
+                .into_iter()
+                .filter(|id| id != from && self.sharing_library(id))
+                .collect();
+            for to in targets {
+                for m in &relay_msgs {
+                    self.send_to(&to, m.clone());
+                }
+            }
         }
     }
 }
@@ -754,40 +859,179 @@ mod tests {
         let (link, _, _) = make_session();
         link.sync_set_library_sharing("phoneA", true);
 
-        // Save VL-prefixed playlist locally.
+        // Save VL-prefixed playlist locally; seeded with current epoch (not 1).
         assert!(saved::set(&link.db, &card("playlist", "VLPL123", "My PL", None), true));
+        let base = now_ms() + 10_000;
         // Incoming removal with bare PL123 and newer timestamp removes VLPL123.
-        link.receive_library_items(&json!({
-            "kind": "sync_library_items",
-            "items": [{
-                "kind": "album",
-                "id": "MPREb_bad_img",
-                "title": "Bad Img",
-                "thumbnail": "https://evil.example/x.jpg",
-                "at_ms": 1000,
-            }],
-            "removed": [{ "kind": "playlist", "id": "PL123", "at_ms": 2000 }],
-        }));
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [{
+                    "kind": "album",
+                    "id": "MPREb_bad_img",
+                    "title": "Bad Img",
+                    "thumbnail": "https://evil.example/x.jpg",
+                    "at_ms": base,
+                }],
+                "removed": [{ "kind": "playlist", "id": "PL123", "at_ms": base + 1000 }],
+            }),
+        );
         let list = saved::list(&link.db);
         assert!(list.iter().all(|i| canonical_id(i.kind, &i.id) != "PL123"));
         let alb = list.iter().find(|i| i.id == "MPREb_bad_img").unwrap();
         assert_eq!(alb.thumbnail, None, "non-google cover dropped");
 
-        // Older re-add is ignored because tombstone is at 2000.
-        link.receive_library_items(&json!({
-            "kind": "sync_library_items",
-            "items": [{ "kind": "playlist", "id": "PL123", "title": "Old", "at_ms": 1500 }],
-            "removed": [],
-        }));
+        // Older re-add is ignored because tombstone is at base + 1000.
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [{
+                    "kind": "playlist",
+                    "id": "PL123",
+                    "title": "Old",
+                    "at_ms": base + 500,
+                }],
+                "removed": [],
+            }),
+        );
         assert!(saved::list(&link.db).iter().all(|i| canonical_id(i.kind, &i.id) != "PL123"));
 
         // Newer re-add wins.
-        link.receive_library_items(&json!({
-            "kind": "sync_library_items",
-            "items": [{ "kind": "playlist", "id": "PL123", "title": "Back", "at_ms": 3000 }],
-            "removed": [],
-        }));
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [{
+                    "kind": "playlist",
+                    "id": "PL123",
+                    "title": "Back",
+                    "at_ms": base + 2000,
+                }],
+                "removed": [],
+            }),
+        );
         assert!(saved::list(&link.db).iter().any(|i| canonical_id(i.kind, &i.id) == "PL123"));
+    }
+
+    #[test]
+    fn offline_remove_and_add_different_and_same_albums() {
+        let (link, _, _) = make_session();
+        link.sync_set_library_sharing("phoneA", true);
+
+        // Pre-existing album X is seeded with current epoch.
+        assert!(saved::set(&link.db, &card("album", "MPREb_X", "Album X", None), true));
+        link.seed_library();
+        let seeded_ts = *load_ledger(&link.db).items.get("album:MPREb_X").unwrap();
+        assert!(seeded_ts > 1, "new save must be seeded with current epoch, got {seeded_ts}");
+
+        // Add album Y locally while offline: gets current epoch (>= seeded_ts).
+        assert!(saved::set(&link.db, &card("album", "MPREb_Y", "Album Y", None), true));
+        let t_add_y = now_ms() + 5_000;
+        let mut ledger = load_ledger(&link.db);
+        reconcile(&link.db, &mut ledger, t_add_y);
+        assert_eq!(ledger.items.get("album:MPREb_Y").copied(), Some(t_add_y));
+
+        // Different albums: phone removed X at t_add_y - 1000 (after X was seeded),
+        // computer added Y at t_add_y. Result keeps Y and removes X.
+        let t_rm_x = t_add_y - 1_000;
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [],
+                "removed": [{ "kind": "album", "id": "MPREb_X", "at_ms": t_rm_x }],
+            }),
+        );
+        let list = saved::list(&link.db);
+        assert!(list.iter().all(|i| i.id != "MPREb_X"));
+        assert!(list.iter().any(|i| i.id == "MPREb_Y"));
+
+        // Same album: phone removed Y BEFORE computer added Y (t_rm_y_old < t_add_y) -> Y stays.
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [],
+                "removed": [{ "kind": "album", "id": "MPREb_Y", "at_ms": t_add_y - 500 }],
+            }),
+        );
+        assert!(saved::list(&link.db).iter().any(|i| i.id == "MPREb_Y"));
+
+        // Same album exact-epoch tie: removal at t_add_y keeps Y added (integrity first).
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [],
+                "removed": [{ "kind": "album", "id": "MPREb_Y", "at_ms": t_add_y }],
+            }),
+        );
+        assert!(saved::list(&link.db).iter().any(|i| i.id == "MPREb_Y"));
+
+        // Same album: newer removal (t_add_y + 1) wins.
+        link.receive_library_items(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [],
+                "removed": [{ "kind": "album", "id": "MPREb_Y", "at_ms": t_add_y + 1 }],
+            }),
+        );
+        assert!(saved::list(&link.db).iter().all(|i| i.id != "MPREb_Y"));
+    }
+
+    #[test]
+    fn equal_epoch_playlist_ties_converge_deterministically() {
+        assert!(should_apply_remote_playlist(0, 0, "", 1000, 0, "aaa"));
+        assert!(!should_apply_remote_playlist(2000, 0, "bbb", 1000, 0, "zzz"));
+        // Integrity: edit beats delete at exact same timestamp.
+        assert!(should_apply_remote_playlist(0, 1000, "", 1000, 0, "aaa"));
+        assert!(!should_apply_remote_playlist(1000, 0, "aaa", 0, 1000, ""));
+        // Two deletes at same timestamp: no-op.
+        assert!(!should_apply_remote_playlist(0, 1000, "", 0, 1000, ""));
+        // Two edits at same timestamp: higher hash wins; equal hash is a no-op.
+        assert!(should_apply_remote_playlist(1000, 0, "0001", 1000, 0, "0002"));
+        assert!(!should_apply_remote_playlist(1000, 0, "0002", 1000, 0, "0001"));
+        assert!(!should_apply_remote_playlist(1000, 0, "0002", 1000, 0, "0002"));
+    }
+
+    #[test]
+    fn incoming_library_merge_relays_to_other_enabled_peers() {
+        let (link, _, mut rx) = make_session();
+        {
+            let mut inner = link.lock();
+            inner.room.users.push(
+                serde_json::from_value(json!({
+                    "user_id": "phoneC",
+                    "username": "phoneC",
+                    "is_host": false,
+                    "is_connected": true,
+                }))
+                .unwrap(),
+            );
+        }
+        link.sync_set_library_sharing("phoneA", true);
+        link.sync_set_library_sharing("phoneC", true);
+        link.on_sync("phoneA", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+        link.on_sync("phoneB", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+        link.on_sync("phoneC", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+        drain_sync(&mut rx);
+
+        let ts = now_ms() + 10_000;
+        link.on_sync(
+            "phoneA",
+            &json!({
+                "kind": "sync_library_items",
+                "items": [{ "kind": "album", "id": "MPREb_R", "title": "Relay", "at_ms": ts }],
+                "removed": [],
+            }),
+        );
+        let sent = drain_sync(&mut rx);
+        assert!(sent.iter().any(|(to, a)| to == "phoneC" && a["kind"] == "sync_library_items"));
+        assert!(!sent.iter().any(|(to, _)| to == "phoneA"));
+        assert!(!sent.iter().any(|(to, _)| to == "phoneB"));
     }
 
     #[test]

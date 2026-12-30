@@ -29,6 +29,7 @@ impl Global for Arrived {}
 pub fn init(cx: &mut App) {
     recent::init(cx);
     let state = nav::state(cx);
+    state.link.seed_library();
     let look = current(&state.db);
     state.link.sync_look_changed(look.clone(), false);
     cx.set_global(Sent(look));

@@ -259,7 +259,7 @@ impl LinkSession {
             "sync_searches" if sharing => {
                 let _ = self.app.emit("link-sync-searches", a);
             }
-            "sync_library_items" if sharing_lib => self.receive_library_items(a),
+            "sync_library_items" if sharing_lib => self.receive_library_items(from, a),
             "sync_library_playlist" if sharing_lib => self.receive_library_playlist(from, a),
             "sync_theme" if self.match_theme() => {
                 let at = a.get("at_ms").and_then(Value::as_i64).unwrap_or(0);
