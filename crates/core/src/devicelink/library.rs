@@ -24,8 +24,23 @@ const MAX_LIB_ITEMS: usize = 100;
 const PLAYLIST_CHUNK: usize = 150;
 /// Cap on chunks accepted for a single incoming playlist transfer.
 const MAX_CHUNKS: usize = 50;
+/// Cap on simultaneous in-flight multi-chunk playlist buffers to bound memory.
+const MAX_CHUNK_BUFFERS: usize = 32;
 /// Cap on stored tombstones so the ledger never grows unbounded.
 const MAX_TOMBSTONES: usize = 1000;
+
+#[derive(Debug, Default)]
+pub(super) struct ReconcileDelta {
+    items: HashSet<String>,
+    removed: HashSet<String>,
+    playlists: HashSet<String>,
+}
+
+impl ReconcileDelta {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.removed.is_empty() && self.playlists.is_empty()
+    }
+}
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct LibraryLedger {
@@ -135,8 +150,8 @@ fn reconcile_saved_in_mem(
     local_items: &[BrowseItem],
     ledger: &mut LibraryLedger,
     now: i64,
-) -> bool {
-    let mut changed = false;
+    delta: &mut ReconcileDelta,
+) {
     let mut present_keys = HashSet::new();
     for item in local_items {
         if !saved::savable(item.kind) || !id_ok(&canonical_id(item.kind, &item.id)) {
@@ -146,12 +161,12 @@ fn reconcile_saved_in_mem(
         present_keys.insert(key.clone());
         if let Some(old_rem) = ledger.removed.remove(&key) {
             let ts = now.max(old_rem.saturating_add(1)).max(1);
-            ledger.items.insert(key, ts);
-            changed = true;
+            ledger.items.insert(key.clone(), ts);
+            delta.items.insert(key);
         } else if !ledger.items.contains_key(&key) {
             // Seed with the current epoch so new saves beat older offline removals.
-            ledger.items.insert(key, now.max(1));
-            changed = true;
+            ledger.items.insert(key.clone(), now.max(1));
+            delta.items.insert(key);
         }
     }
     let gone_keys: Vec<String> =
@@ -159,19 +174,21 @@ fn reconcile_saved_in_mem(
     for key in gone_keys {
         if let Some(old_saved) = ledger.items.remove(&key) {
             let ts = now.max(old_saved.saturating_add(1)).max(1);
-            ledger.removed.insert(key, ts);
-            changed = true;
+            ledger.removed.insert(key.clone(), ts);
+            delta.removed.insert(key);
         }
     }
     trim_tombstones(&mut ledger.removed);
-    changed
 }
 
 /// Reconcile local saved items (`native_saved`) and local playlists against the ledger.
-/// Returns `true` if the ledger changed and was persisted.
-pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
+/// Persists the ledger if anything changed and returns the keys/playlists that changed.
+pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> ReconcileDelta {
+    let mut delta = ReconcileDelta::default();
     let local_items = saved::list(db);
-    let mut changed = reconcile_saved_in_mem(&local_items, ledger, now);
+    let before_rem = ledger.removed.len();
+    reconcile_saved_in_mem(&local_items, ledger, now, &mut delta);
+    let trimmed = ledger.removed.len() < before_rem;
 
     // 2. Local playlists.
     let playlists = db.local_playlists_with_times();
@@ -199,14 +216,14 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
                     meta.updated_at_ms = now.max(prev.saturating_add(1)).max(1);
                     meta.deleted_at_ms = 0;
                     meta.hash = hash;
-                    changed = true;
+                    delta.playlists.insert(sync_id.clone());
                 }
             }
         } else {
             let sync_id = new_device_id();
             seen_sync_ids.insert(sync_id.clone());
             ledger.playlists.insert(
-                sync_id,
+                sync_id.clone(),
                 PlaylistMeta {
                     local_id: Some(p.id),
                     updated_at_ms: now.max(1),
@@ -214,7 +231,7 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
                     hash,
                 },
             );
-            changed = true;
+            delta.playlists.insert(sync_id);
         }
     }
     for (sync_id, meta) in ledger.playlists.iter_mut() {
@@ -223,21 +240,26 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> bool {
             meta.local_id = None;
             meta.deleted_at_ms = now.max(prev.saturating_add(1)).max(1);
             meta.hash.clear();
-            changed = true;
+            delta.playlists.insert(sync_id.clone());
         }
     }
 
-    if changed {
+    if !delta.is_empty() || trimmed {
         save_ledger(db, ledger);
     }
-    changed
+    delta
 }
 
 fn build_item_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
-    build_item_messages_from(&saved::list(db), ledger)
+    build_item_messages_from(&saved::list(db), ledger, None, None)
 }
 
-fn build_item_messages_from(local_items: &[BrowseItem], ledger: &LibraryLedger) -> Vec<Value> {
+fn build_item_messages_from(
+    local_items: &[BrowseItem],
+    ledger: &LibraryLedger,
+    only_items: Option<&HashSet<String>>,
+    only_removed: Option<&HashSet<String>>,
+) -> Vec<Value> {
     let mut items_wire = Vec::new();
     for item in local_items {
         if !saved::savable(item.kind) {
@@ -248,7 +270,10 @@ fn build_item_messages_from(local_items: &[BrowseItem], ledger: &LibraryLedger) 
             continue;
         }
         let key = item_key(item.kind, &item.id);
-        let at_ms = ledger.items.get(&key).copied().unwrap_or(1);
+        if only_items.is_some_and(|set| !set.contains(&key)) {
+            continue;
+        }
+        let at_ms = ledger.items.get(&key).copied().unwrap_or_else(|| now_ms().max(1));
         let mut obj = json!({
             "kind": item.kind,
             "id": canon,
@@ -267,6 +292,9 @@ fn build_item_messages_from(local_items: &[BrowseItem], ledger: &LibraryLedger) 
     }
     let mut removed_wire = Vec::new();
     for (key, &at_ms) in &ledger.removed {
+        if only_removed.is_some_and(|set| !set.contains(key)) {
+            continue;
+        }
         let Some((kind, id)) = key.split_once(':') else { continue };
         if !saved::savable(kind) || !id_ok(id) {
             continue;
@@ -469,7 +497,7 @@ impl LinkSession {
         }
     }
 
-    /// Reconcile local library changes and push to every online peer that mutually opted in.
+    /// Reconcile local library changes and push only the changed delta to mutually opted-in peers.
     pub fn sync_library_changed(&self) {
         let targets = self.listeners(|h| h.library, false);
         let targets: Vec<String> =
@@ -477,12 +505,24 @@ impl LinkSession {
         let msgs = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
-            let changed = reconcile(&self.db, &mut ledger, now_ms());
-            if !changed || targets.is_empty() {
+            let delta = reconcile(&self.db, &mut ledger, now_ms());
+            if delta.is_empty() || targets.is_empty() {
                 return;
             }
-            let mut out = build_item_messages(&self.db, &ledger);
-            out.extend(build_playlist_messages(&self.db, &ledger));
+            let mut out = if delta.items.is_empty() && delta.removed.is_empty() {
+                Vec::new()
+            } else {
+                build_item_messages_from(
+                    &saved::list(&self.db),
+                    &ledger,
+                    Some(&delta.items),
+                    Some(&delta.removed),
+                )
+            };
+            if !delta.playlists.is_empty() {
+                let ids: Vec<&str> = delta.playlists.iter().map(String::as_str).collect();
+                out.extend(build_playlist_messages_for(&self.db, &ledger, &ids));
+            }
             out
         };
         for to in targets {
@@ -508,7 +548,10 @@ impl LinkSession {
                         raw_s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
                     let mut ledger: LibraryLedger =
                         raw_l.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-                    let mut ledger_changed = reconcile_saved_in_mem(&list, &mut ledger, now);
+                    let mut delta = ReconcileDelta::default();
+                    let before_rem = ledger.removed.len();
+                    reconcile_saved_in_mem(&list, &mut ledger, now, &mut delta);
+                    let mut ledger_changed = !delta.is_empty() || ledger.removed.len() < before_rem;
 
                     if let Some(items) = a.get("items").and_then(Value::as_array) {
                         for raw in items {
@@ -520,7 +563,8 @@ impl LinkSession {
                             let local_removed = ledger.removed.get(&key).copied().unwrap_or(0);
                             let local_saved = ledger.items.get(&key).copied().unwrap_or(0);
                             let exists = find_saved_index(&list, &kind, &canon).is_some();
-                            // Keep added if never tombstoned, already present, or at/after tombstone.
+                            // Keep added if never tombstoned, already present,
+                            // or at/after tombstone.
                             let accept =
                                 (!exists && local_removed == 0) || exists || at_ms >= local_removed;
                             if accept {
@@ -591,7 +635,7 @@ impl LinkSession {
                         trim_tombstones(&mut ledger.removed);
                     }
                     if saved_changed || ledger_changed {
-                        relay = Some(build_item_messages_from(&list, &ledger));
+                        relay = Some(build_item_messages_from(&list, &ledger, None, None));
                     }
                     let new_saved =
                         saved_changed.then(|| serde_json::to_string(&list).ok()).flatten();
@@ -652,9 +696,16 @@ impl LinkSession {
         let assembled = {
             let mut s = self.sync();
             if chunks == 1 {
-                Some((title, description, tracks))
+                Some((title, description, deleted_at_ms, tracks))
             } else {
                 let key = (from.to_string(), sync_id.clone(), updated_at_ms);
+                if !s.playlist_chunks.contains_key(&key)
+                    && s.playlist_chunks.len() >= MAX_CHUNK_BUFFERS
+                {
+                    if let Some(evict) = s.playlist_chunks.keys().next().cloned() {
+                        s.playlist_chunks.remove(&evict);
+                    }
+                }
                 let buf = s.playlist_chunks.entry(key.clone()).or_insert_with(|| {
                     PlaylistChunkBuffer {
                         title: title.clone(),
@@ -676,21 +727,23 @@ impl LinkSession {
                     let done = s.playlist_chunks.remove(&key).unwrap();
                     let all_tracks =
                         done.parts.into_values().flatten().collect::<Vec<Value>>();
-                    Some((done.title, done.description, all_tracks))
+                    Some((done.title, done.description, done.deleted_at_ms, all_tracks))
                 } else {
                     None
                 }
             }
         };
 
-        let Some((title, description, raw_tracks)) = assembled else { return };
+        let Some((title, description, assembled_deleted_at_ms, raw_tracks)) = assembled else {
+            return;
+        };
 
         let (db_changed, relay_msgs) = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
             reconcile(&self.db, &mut ledger, now_ms());
             let local_meta = ledger.playlists.get(&sync_id).cloned().unwrap_or_default();
-            let is_delete = deleted_at_ms > updated_at_ms;
+            let is_delete = assembled_deleted_at_ms > updated_at_ms;
             let (final_title, parsed, remote_hash) = if is_delete {
                 ("Synced playlist", Vec::new(), String::new())
             } else {
@@ -708,7 +761,7 @@ impl LinkSession {
                 local_meta.deleted_at_ms,
                 &local_meta.hash,
                 updated_at_ms,
-                deleted_at_ms,
+                assembled_deleted_at_ms,
                 &remote_hash,
             ) {
                 return;
@@ -719,7 +772,7 @@ impl LinkSession {
                     PlaylistMeta {
                         local_id: None,
                         updated_at_ms,
-                        deleted_at_ms,
+                        deleted_at_ms: assembled_deleted_at_ms,
                         hash: String::new(),
                     },
                 );

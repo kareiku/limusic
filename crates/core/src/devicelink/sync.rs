@@ -165,6 +165,11 @@ impl LinkSession {
         s.playlist_chunks.clear();
     }
 
+    /// A peer went offline or left: drop any incomplete multi-chunk playlist buffers from it.
+    pub(super) fn sync_peer_offline(&self, id: &str) {
+        self.sync().playlist_chunks.retain(|(from, _, _), _| from != id);
+    }
+
     /// The link is gone: nothing is owed to its devices any more. The mirrors stay, the UI pushed
     /// them once and won't again.
     pub(super) fn sync_forget(&self, id: Option<&str>) {
@@ -173,6 +178,7 @@ impl LinkSession {
             Some(id) => {
                 s.heard.remove(id);
                 s.sent_up_to.remove(id);
+                s.playlist_chunks.retain(|(from, _, _), _| from != id);
                 if s.prompt.as_deref() == Some(id) {
                     s.prompt = None;
                 }
@@ -184,6 +190,7 @@ impl LinkSession {
             None => {
                 s.heard.clear();
                 s.sent_up_to.clear();
+                s.playlist_chunks.clear();
                 s.prompt = None;
                 self.db.delete_setting(PEERS);
             }
