@@ -26,11 +26,15 @@ fn parsed(stored: Option<&str>) -> Vec<BrowseItem> {
 
 /// Whether two library item IDs refer to the same entry (`VL` prefix stripped for playlists).
 pub fn same_id(kind: &str, a: &str, b: &str) -> bool {
-    let norm = |s: &str| {
+    fn norm<'a>(kind: &str, s: &'a str) -> &'a str {
         let trimmed = s.trim();
-        if kind == "playlist" { trimmed.strip_prefix("VL").unwrap_or(trimmed) } else { trimmed }
-    };
-    norm(a) == norm(b)
+        if kind == "playlist" {
+            trimmed.strip_prefix("VL").unwrap_or(trimmed)
+        } else {
+            trimmed
+        }
+    }
+    norm(kind, a) == norm(kind, b)
 }
 
 /// Saves `item` on this machine or takes it out. Whether that changed anything.

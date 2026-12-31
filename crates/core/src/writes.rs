@@ -251,10 +251,8 @@ pub async fn move_in_playlist(
             .map(|(r, before)| Ok((row(r)?, before.as_ref().map(row).transpose()?)))
             .collect::<Result<Vec<_>, String>>()?;
         let key = local_key(playlist_id)?;
-        let res = state
-            .db
-            .move_local_playlist_tracks(key, &rows, crate::db::now_secs())
-            .map_err(db_err);
+        let res =
+            state.db.move_local_playlist_tracks(key, &rows, crate::db::now_secs()).map_err(db_err);
         if res.is_ok() {
             state.link.sync_library_changed();
         }

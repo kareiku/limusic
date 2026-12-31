@@ -135,9 +135,7 @@ fn find_saved_index(list: &[BrowseItem], kind: &str, canon: &str) -> Option<usiz
 }
 
 fn load_ledger(db: &Db) -> LibraryLedger {
-    db.get_setting(LIBRARY_LEDGER)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    db.get_setting(LIBRARY_LEDGER).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn save_ledger(db: &Db, ledger: &LibraryLedger) {
@@ -283,8 +281,7 @@ fn build_item_messages_from(
         if let Some(sub) = item.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
             obj["subtitle"] = sub.into();
         }
-        if let Some(thumb) =
-            item.thumbnail.as_deref().filter(|t| listen_protocol::google_image(t))
+        if let Some(thumb) = item.thumbnail.as_deref().filter(|t| listen_protocol::google_image(t))
         {
             obj["thumbnail"] = thumb.into();
         }
@@ -706,15 +703,14 @@ impl LinkSession {
                         s.playlist_chunks.remove(&evict);
                     }
                 }
-                let buf = s.playlist_chunks.entry(key.clone()).or_insert_with(|| {
-                    PlaylistChunkBuffer {
+                let buf =
+                    s.playlist_chunks.entry(key.clone()).or_insert_with(|| PlaylistChunkBuffer {
                         title: title.clone(),
                         description: description.clone(),
                         deleted_at_ms,
                         chunks,
                         parts: BTreeMap::new(),
-                    }
-                });
+                    });
                 if buf.chunks != chunks {
                     buf.parts.clear();
                     buf.chunks = chunks;
@@ -725,8 +721,7 @@ impl LinkSession {
                 buf.parts.insert(chunk, tracks);
                 if buf.parts.len() == buf.chunks {
                     let done = s.playlist_chunks.remove(&key).unwrap();
-                    let all_tracks =
-                        done.parts.into_values().flatten().collect::<Vec<Value>>();
+                    let all_tracks = done.parts.into_values().flatten().collect::<Vec<Value>>();
                     Some((done.title, done.description, done.deleted_at_ms, all_tracks))
                 } else {
                     None

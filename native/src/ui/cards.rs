@@ -308,11 +308,10 @@ fn library_button(item: &BrowseItem, cx: &App) -> Option<StripButton> {
 pub(super) fn set_in_library(card: BrowseItem, save: bool, library: Entity<Library>, cx: &mut App) {
     let st = nav::state(cx);
     let account = st.it.is_logged_in();
-    let here = library
-        .read(cx)
-        .saved
-        .iter()
-        .any(|s| s.kind == card.kind && limusic_core::saved::same_id(card.kind, &s.id, &card.id));
+    let here =
+        library.read(cx).saved.iter().any(|s| {
+            s.kind == card.kind && limusic_core::saved::same_id(card.kind, &s.id, &card.id)
+        });
     let local = !account || (here && !save);
     if local {
         if limusic_core::saved::set(&st.db, &card, save) {
