@@ -1141,4 +1141,19 @@ mod tests {
         assert_eq!(ids(&lib.albums), ["MPREc"]);
         assert!(lib.artists.is_empty() && lib.extras_error.is_none());
     }
+
+    #[test]
+    fn sync_saved_prunes_removed_normalizes_vl_and_keeps_local_playlists() {
+        let on_repeat = limusic_core::state::ON_REPEAT_ID;
+        let local = format!("{}7", limusic_core::state::LOCAL_PLAYLIST_PREFIX);
+        let mut lib = Library {
+            playlists: vec![card(on_repeat), card(&local), card("VLPL_KEEP"), card("VLPL_DROP")],
+            saved: vec![card("PL_KEEP"), card("PL_DROP")],
+            ..Default::default()
+        };
+        // PL_DROP disappears (even though list holds VLPL_DROP), PL_NEW arrives, PL_KEEP stays.
+        lib.sync_saved(vec![card("VLPL_KEEP"), card("PL_NEW")]);
+        assert_eq!(ids(&lib.playlists), [on_repeat, &local, "PL_NEW", "VLPL_KEEP"]);
+        assert_eq!(ids(&lib.saved), ["VLPL_KEEP", "PL_NEW"]);
+    }
 }

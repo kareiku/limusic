@@ -1205,7 +1205,8 @@ mod tests {
         assert_eq!(link.db.local_playlist_tracks(lid).len(), 2);
 
         // Add a local file track; updating the playlist from remote preserves it.
-        let local_json = json!({"video_id": "LOCAL:/music/a.mp3", "title": "Local"}).to_string();
+        let local_json =
+            json!({"video_id": "LOCAL:/music/a.mp3", "title": "Local", "artists": ""}).to_string();
         link.db
             .add_local_playlist_tracks(lid, &[("LOCAL:/music/a.mp3".into(), local_json)], 2)
             .unwrap();
@@ -1261,5 +1262,997 @@ mod tests {
             }),
         );
         assert!(link.db.local_playlists().is_empty());
+    }
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+
+        fn signed(&mut self, bound: i64) -> i64 {
+            let span = (bound as u64) * 2 + 1;
+            (self.next() % span) as i64 - bound
+        }
+    }
+
+    struct PeerNode {
+        id: &'static str,
+        link: std::sync::Arc<LinkSession>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+        online: bool,
+    }
+
+    struct Mesh {
+        peers: Vec<PeerNode>,
+        queue: std::collections::VecDeque<(String, String, Value)>,
+    }
+
+    impl Mesh {
+        fn new(ids: &[&'static str]) -> Self {
+            struct Noop;
+            impl crate::host::Frontend for Noop {
+                fn emit_json(&self, _: &str, _: String) {}
+            }
+            let mut peers = Vec::new();
+            for &id in ids {
+                let db = std::sync::Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
+                let (link, _) = LinkSession::new(crate::host::App::new(Noop), db);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                {
+                    let mut inner = link.lock();
+                    inner.joined = true;
+                    inner.outbound = Some(tx);
+                    inner.room.users = ids
+                        .iter()
+                        .filter(|&&other| other != id)
+                        .map(|&other| {
+                            serde_json::from_value(json!({
+                                "user_id": other,
+                                "username": other,
+                                "is_host": false,
+                                "is_connected": false,
+                            }))
+                            .unwrap()
+                        })
+                        .collect();
+                }
+                for &other in ids {
+                    if other != id {
+                        link.sync_set_library_sharing(other, true);
+                    }
+                }
+                // Drain any initial messages.
+                while rx.try_recv().is_ok() {}
+                peers.push(PeerNode { id, link, rx, online: false });
+            }
+            Self { peers, queue: std::collections::VecDeque::new() }
+        }
+
+        fn peer(&self, id: &str) -> &PeerNode {
+            self.peers.iter().find(|p| p.id == id).unwrap()
+        }
+
+        fn collect_outbound(&mut self) {
+            for p in &mut self.peers {
+                while let Ok(msg) = p.rx.try_recv() {
+                    if !p.online {
+                        continue;
+                    }
+                    if let ClientMessage::Remote { action, to: Some(to) } = msg {
+                        self.queue.push_back((p.id.to_string(), to, action));
+                    }
+                }
+            }
+        }
+
+        fn set_online(&mut self, id: &str, online: bool) {
+            let idx = self.peers.iter().position(|p| p.id == id).unwrap();
+            let was = self.peers[idx].online;
+            self.peers[idx].online = online;
+            let others_online: Vec<String> =
+                self.peers.iter().filter(|p| p.id != id && p.online).map(|p| p.id.into()).collect();
+            {
+                let mut inner = self.peers[idx].link.lock();
+                inner.joined = online;
+                for u in &mut inner.room.users {
+                    u.is_connected = online && others_online.contains(&u.user_id);
+                }
+            }
+            if !online && was {
+                self.peers[idx].link.sync().playlist_chunks.clear();
+                self.peers[idx].link.sync_rejoined();
+                for other in &others_online {
+                    let other_peer = self.peer(other);
+                    {
+                        let mut inner = other_peer.link.lock();
+                        for u in &mut inner.room.users {
+                            if u.user_id == id {
+                                u.is_connected = false;
+                            }
+                        }
+                    }
+                    other_peer.link.sync_peer_offline(id);
+                }
+                self.queue.retain(|(from, to, _)| from != id && to != id);
+            } else if online && !was {
+                for other in &others_online {
+                    let other_peer = self.peer(other);
+                    {
+                        let mut inner = other_peer.link.lock();
+                        for u in &mut inner.room.users {
+                            if u.user_id == id {
+                                u.is_connected = true;
+                            }
+                        }
+                    }
+                    self.peers[idx].link.sync_hello(other, true);
+                }
+                self.collect_outbound();
+            }
+        }
+
+        fn connect_all_and_hello(&mut self) {
+            let ids: Vec<&'static str> = self.peers.iter().map(|p| p.id).collect();
+            for &id in &ids {
+                self.set_online(id, true);
+            }
+            for &from in &ids {
+                for &to in &ids {
+                    if from != to {
+                        self.peer(from).link.sync_hello(to, false);
+                    }
+                }
+            }
+            self.collect_outbound();
+        }
+
+        fn drain_ordered(&mut self, max_steps: usize) -> usize {
+            let mut steps = 0;
+            self.collect_outbound();
+            while let Some((from, to, action)) = self.queue.pop_front() {
+                assert!(steps < max_steps, "non-terminating sync loop after {steps} steps");
+                steps += 1;
+                let target = self.peer(&to);
+                if target.online && self.peer(&from).online {
+                    target.link.on_sync(&from, &action);
+                }
+                self.collect_outbound();
+            }
+            steps
+        }
+
+        fn drain_shuffled(&mut self, rng: &mut XorShift64, dup_pct: usize, max_steps: usize) {
+            let mut steps = 0;
+            self.collect_outbound();
+            while !self.queue.is_empty() {
+                assert!(steps < max_steps, "non-terminating shuffled sync after {steps} steps");
+                let idx = rng.range(self.queue.len());
+                let (from, to, action) = self.queue.remove(idx).unwrap();
+                steps += 1;
+                let target = self.peer(&to);
+                if target.online && self.peer(&from).online {
+                    target.link.on_sync(&from, &action);
+                    if rng.range(100) < dup_pct {
+                        target.link.on_sync(&from, &action);
+                    }
+                }
+                self.collect_outbound();
+            }
+        }
+    }
+
+    fn canonical_saved_set(db: &Db) -> std::collections::BTreeSet<(String, String)> {
+        saved::list(db)
+            .into_iter()
+            .map(|i| (i.kind.to_string(), canonical_id(i.kind, &i.id)))
+            .collect()
+    }
+
+    fn ledger_items_btree(db: &Db) -> BTreeMap<String, i64> {
+        load_ledger(db).items.into_iter().collect()
+    }
+
+    fn ledger_removed_btree(db: &Db) -> BTreeMap<String, i64> {
+        load_ledger(db).removed.into_iter().collect()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PlaylistState {
+        alive: bool,
+        updated_at_ms: i64,
+        deleted_at_ms: i64,
+        title: String,
+        description: String,
+        shareable_ids: Vec<String>,
+    }
+
+    fn playlist_state_map(db: &Db) -> BTreeMap<String, PlaylistState> {
+        let ledger = load_ledger(db);
+        let mut out = BTreeMap::new();
+        for (sid, meta) in ledger.playlists {
+            if let Some(lid) = meta.local_id {
+                let p = db.local_playlist(lid).expect("ledger local_id must exist");
+                let ids: Vec<String> = db
+                    .local_playlist_tracks(lid)
+                    .into_iter()
+                    .filter_map(|(_, j, _)| {
+                        let s: innertube::SongItem = serde_json::from_str(&j).ok()?;
+                        video_id_ok(&s.video_id).then_some(s.video_id)
+                    })
+                    .collect();
+                out.insert(
+                    sid,
+                    PlaylistState {
+                        alive: true,
+                        updated_at_ms: meta.updated_at_ms,
+                        deleted_at_ms: meta.deleted_at_ms,
+                        title: p.title,
+                        description: p.description,
+                        shareable_ids: ids,
+                    },
+                );
+            } else {
+                out.insert(
+                    sid,
+                    PlaylistState {
+                        alive: false,
+                        updated_at_ms: meta.updated_at_ms,
+                        deleted_at_ms: meta.deleted_at_ms,
+                        title: String::new(),
+                        description: String::new(),
+                        shareable_ids: Vec::new(),
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    fn assert_peers_converged(mesh: &Mesh) {
+        let ref_db = &mesh.peers[0].link.db;
+        let ref_saved = canonical_saved_set(ref_db);
+        let ref_items = ledger_items_btree(ref_db);
+        let ref_rem = ledger_removed_btree(ref_db);
+        let ref_pls = playlist_state_map(ref_db);
+        for p in &mesh.peers[1..] {
+            assert_eq!(canonical_saved_set(&p.link.db), ref_saved, "saved mismatch on {}", p.id);
+            assert_eq!(ledger_items_btree(&p.link.db), ref_items, "items mismatch on {}", p.id);
+            assert_eq!(ledger_removed_btree(&p.link.db), ref_rem, "removed mismatch on {}", p.id);
+            assert_eq!(playlist_state_map(&p.link.db), ref_pls, "playlists mismatch on {}", p.id);
+        }
+    }
+
+    fn set_offline_state(db: &Db, t: i64, adds: &[(&str, &str)], removes: &[(&str, &str)]) {
+        for &(kind, id) in adds {
+            assert!(saved::set(db, &card(kind, id, id, None), true));
+        }
+        for &(kind, id) in removes {
+            saved::set(db, &card(kind, id, id, None), false);
+        }
+        let mut ledger = load_ledger(db);
+        reconcile(db, &mut ledger, t);
+    }
+
+    #[test]
+    fn simultaneous_start_different_and_same_album_all_orderings() {
+        let modes = ["phone_first", "desktop_first", "interleaved", "duplicated"];
+        let base = now_ms() + 100_000;
+
+        let cases: &[(&str, i64, i64, bool, bool, bool, bool)] = &[
+            // (label, t_phone_rm, t_comp_add, diff_album, seed_both, expect_x, expect_y)
+            ("diff_add_after_rm", base + 1000, base + 2000, true, false, false, true),
+            ("diff_add_before_rm", base + 2000, base + 1000, true, false, false, true),
+            ("same_add_after_rm", base + 1000, base + 2000, false, false, true, false),
+            ("same_rm_after_add", base + 2000, base + 1000, false, false, false, false),
+            ("same_exact_tie", base + 2000, base + 2000, false, false, true, false),
+            ("same_seeded_untouched_comp", base + 1000, base, false, true, false, false),
+        ];
+
+        for &(label, t_rm, t_add, diff_album, seed_both, expect_x, expect_y) in cases {
+            for mode in modes {
+                let mut mesh = Mesh::new(&["desktop", "phone"]);
+                let d_db = mesh.peer("desktop").link.db.clone();
+                let p_db = mesh.peer("phone").link.db.clone();
+
+                // Both start with X seeded at `base`.
+                set_offline_state(&d_db, base, &[("album", "MPREb_X")], &[]);
+                set_offline_state(&p_db, base, &[("album", "MPREb_X")], &[]);
+
+                // Offline mutations.
+                set_offline_state(&p_db, t_rm, &[], &[("album", "MPREb_X")]);
+                if diff_album {
+                    set_offline_state(&d_db, t_add, &[("album", "MPREb_Y")], &[]);
+                } else if !seed_both {
+                    // Remove first, then re-add at t_add so computer has a genuine newer add epoch.
+                    let rm_before = (base + 1).min(t_add - 1);
+                    set_offline_state(&d_db, rm_before, &[], &[("album", "MPREb_X")]);
+                    set_offline_state(&d_db, t_add, &[("album", "MPREb_X")], &[]);
+                }
+
+                // Simultaneous start.
+                mesh.connect_all_and_hello();
+                match mode {
+                    "phone_first" => {
+                        mesh.queue
+                            .make_contiguous()
+                            .sort_by_key(|(f, _, _)| if f == "phone" { 0 } else { 1 });
+                        mesh.drain_ordered(200);
+                    }
+                    "desktop_first" => {
+                        mesh.queue.make_contiguous().sort_by_key(|(f, _, _)| {
+                            if f == "desktop" {
+                                0
+                            } else {
+                                1
+                            }
+                        });
+                        mesh.drain_ordered(200);
+                    }
+                    "interleaved" => {
+                        let mut rng = XorShift64(0xdead_beef_cafe_1234);
+                        mesh.drain_shuffled(&mut rng, 0, 200);
+                    }
+                    "duplicated" => {
+                        let mut rng = XorShift64(0x1234_5678_9abc_def0);
+                        mesh.drain_shuffled(&mut rng, 80, 400);
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert_peers_converged(&mesh);
+                let got = canonical_saved_set(&d_db);
+                assert_eq!(
+                    got.contains(&("album".into(), "MPREb_X".into())),
+                    expect_x,
+                    "{label}/{mode}: wrong X state: {got:?}"
+                );
+                assert_eq!(
+                    got.contains(&("album".into(), "MPREb_Y".into())),
+                    expect_y,
+                    "{label}/{mode}: wrong Y state: {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_local_edit_not_swallowed_by_incoming_sync_or_hello() {
+        // 1. Local saved::set followed by incoming receive_library_items before sync_library_changed.
+        {
+            let (link, _, mut rx) = make_session();
+            link.sync_set_library_sharing("phoneA", true);
+            link.on_sync("phoneA", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+            drain_sync(&mut rx);
+
+            assert!(saved::set(&link.db, &card("album", "MPREb_LOCAL", "Local", None), true));
+            let older = 1;
+            link.receive_library_items(
+                "phoneA",
+                &json!({
+                    "kind": "sync_library_items",
+                    "items": [],
+                    "removed": [{ "kind": "album", "id": "MPREb_LOCAL", "at_ms": older }],
+                }),
+            );
+            let sent = drain_sync(&mut rx);
+            assert!(
+                sent.iter().any(|(to, a)| {
+                    to == "phoneA"
+                        && a["kind"] == "sync_library_items"
+                        && a["items"]
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(|i| i["id"] == "MPREb_LOCAL"))
+                }),
+                "phoneA must receive local item instead of having delta swallowed: {sent:?}"
+            );
+        }
+
+        // 2. Local playlist edit followed by incoming rejected AND accepted sync_library_playlist.
+        {
+            let (link, _, mut rx) = make_session();
+            link.sync_set_library_sharing("phoneA", true);
+            link.on_sync("phoneA", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+            drain_sync(&mut rx);
+
+            let lid = link.db.create_local_playlist("Mine", 10).unwrap();
+            link.seed_library();
+            let sid = load_ledger(&link.db).playlists.keys().next().unwrap().clone();
+            // Edit locally WITHOUT calling sync_library_changed yet.
+            link.db.edit_local_playlist(lid, Some("Mine Edited"), Some("local desc"), 20).unwrap();
+
+            // Rejected incoming update for the SAME playlist must flush "Mine Edited" to phoneA.
+            link.receive_library_playlist(
+                "phoneA",
+                &json!({
+                    "kind": "sync_library_playlist",
+                    "sync_id": sid,
+                    "title": "Stale",
+                    "description": "",
+                    "updated_at_ms": 1,
+                    "deleted_at_ms": 0,
+                    "chunk": 0,
+                    "chunks": 1,
+                    "tracks": [],
+                }),
+            );
+            let sent = drain_sync(&mut rx);
+            assert!(
+                sent.iter().any(|(to, a)| {
+                    to == "phoneA"
+                        && a["kind"] == "sync_library_playlist"
+                        && a["sync_id"] == sid
+                        && a["title"] == "Mine Edited"
+                }),
+                "rejected incoming playlist must not swallow local edit: {sent:?}"
+            );
+
+            // Edit locally again, then receive an accepted update for a DIFFERENT playlist.
+            link.db.edit_local_playlist(lid, Some("Mine v2"), None, 30).unwrap();
+            link.receive_library_playlist(
+                "phoneA",
+                &json!({
+                    "kind": "sync_library_playlist",
+                    "sync_id": "other-pl-uuid",
+                    "title": "Other",
+                    "description": "",
+                    "updated_at_ms": now_ms() + 10_000,
+                    "deleted_at_ms": 0,
+                    "chunk": 0,
+                    "chunks": 1,
+                    "tracks": [],
+                }),
+            );
+            let sent = drain_sync(&mut rx);
+            assert!(
+                sent.iter().any(|(to, a)| {
+                    to == "phoneA"
+                        && a["kind"] == "sync_library_playlist"
+                        && a["sync_id"] == sid
+                        && a["title"] == "Mine v2"
+                }),
+                "accepted incoming other playlist must not swallow local edit: {sent:?}"
+            );
+        }
+
+        // 3. Local saved::set followed by send_library("phoneA") while phoneB is online.
+        {
+            let (link, _, mut rx) = make_session();
+            link.sync_set_library_sharing("phoneA", true);
+            link.sync_set_library_sharing("phoneB", true);
+            link.on_sync("phoneA", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+            link.on_sync("phoneB", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+            drain_sync(&mut rx);
+
+            assert!(saved::set(&link.db, &card("album", "MPREb_SEND", "Send", None), true));
+            link.send_library("phoneA");
+            let sent = drain_sync(&mut rx);
+            assert!(
+                sent.iter().any(|(to, a)| {
+                    to == "phoneB"
+                        && a["kind"] == "sync_library_items"
+                        && a["items"]
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(|i| i["id"] == "MPREb_SEND"))
+                }),
+                "phoneB must receive local delta reconciled during send_library(phoneA): {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multithreaded_sqlite_and_link_session_hammer() {
+        let (link, _, _rx) = make_session();
+        link.sync_set_library_sharing("phoneA", true);
+        link.on_sync("phoneA", &json!({ "kind": "sync_hello", "v": 1, "library": true }));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+
+        let t1 = {
+            let link = link.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..150usize {
+                    let id = match i % 3 {
+                        0 => format!("MPREb_T{}", i % 10),
+                        1 => format!("VLPL_T{}", i % 10),
+                        _ => format!("PL_T{}", i % 10),
+                    };
+                    let kind = if i % 3 == 0 { "album" } else { "playlist" };
+                    let save = i % 2 == 0;
+                    saved::set(&link.db, &card(kind, &id, &id, None), save);
+                    link.sync_library_changed();
+                }
+            })
+        };
+
+        let t2 = {
+            let link = link.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let base = now_ms();
+                for i in 0..150i64 {
+                    let id = if i % 2 == 0 {
+                        format!("MPREb_T{}", i % 10)
+                    } else {
+                        format!("MPREb_R{}", i % 8)
+                    };
+                    let msg = if i % 3 == 0 {
+                        json!({
+                            "kind": "sync_library_items",
+                            "items": [],
+                            "removed": [{ "kind": "album", "id": id, "at_ms": base + i }],
+                        })
+                    } else {
+                        json!({
+                            "kind": "sync_library_items",
+                            "items": [{ "kind": "album", "id": id, "title": id, "at_ms": base + i }],
+                            "removed": [],
+                        })
+                    };
+                    link.on_sync("phoneA", &msg);
+                }
+            })
+        };
+
+        let t3 = {
+            let link = link.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut created = Vec::new();
+                for i in 0..120i64 {
+                    match i % 4 {
+                        0 => {
+                            if let Ok(lid) = link.db.create_local_playlist(&format!("L{i}"), i + 1)
+                            {
+                                created.push(lid);
+                            }
+                        }
+                        1 => {
+                            if let Some(&lid) = created.last() {
+                                let vid = format!("vid_{}", i % 5);
+                                let j = json!({ "video_id": vid, "title": "Song", "artists": "" })
+                                    .to_string();
+                                let _ = link.db.add_local_playlist_tracks(lid, &[(vid, j)], i + 1);
+                            }
+                        }
+                        2 => {
+                            if let Some(&lid) = created.last() {
+                                let _ = link.db.edit_local_playlist(
+                                    lid,
+                                    Some(&format!("E{i}")),
+                                    Some("d"),
+                                    i + 1,
+                                );
+                            }
+                        }
+                        _ => {
+                            if created.len() > 2 {
+                                let lid = created.remove(0);
+                                let _ = link.db.delete_local_playlist(lid);
+                            }
+                        }
+                    }
+                    link.sync_library_changed();
+                }
+            })
+        };
+
+        let t4 = {
+            let link = link.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let base = now_ms();
+                for i in 0..120i64 {
+                    let sid = format!("hammer-pl-{}", i % 6);
+                    if i % 5 == 0 {
+                        link.on_sync(
+                            "phoneA",
+                            &json!({
+                                "kind": "sync_library_playlist",
+                                "sync_id": sid,
+                                "title": format!("Mix {i}"),
+                                "description": "partial",
+                                "updated_at_ms": base + i,
+                                "deleted_at_ms": 0,
+                                "chunk": 0,
+                                "chunks": 2,
+                                "tracks": [{ "id": "vid_p", "title": "P", "artists": [], "duration_s": 10, "video": false }],
+                            }),
+                        );
+                        link.sync_peer_offline("phoneA");
+                    } else if i % 7 == 0 {
+                        link.on_sync(
+                            "phoneA",
+                            &json!({
+                                "kind": "sync_library_playlist",
+                                "sync_id": sid,
+                                "title": "",
+                                "description": "",
+                                "updated_at_ms": base + i,
+                                "deleted_at_ms": base + i + 1,
+                                "chunk": 0,
+                                "chunks": 1,
+                                "tracks": [],
+                            }),
+                        );
+                    } else {
+                        link.on_sync(
+                            "phoneA",
+                            &json!({
+                                "kind": "sync_library_playlist",
+                                "sync_id": sid,
+                                "title": format!("Mix {i}"),
+                                "description": "ok",
+                                "updated_at_ms": base + i,
+                                "deleted_at_ms": 0,
+                                "chunk": 0,
+                                "chunks": 1,
+                                "tracks": [{ "id": format!("vid_{}", i % 5), "title": "S", "artists": [], "duration_s": 60, "video": false }],
+                            }),
+                        );
+                    }
+                }
+            })
+        };
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        t4.join().unwrap();
+
+        link.sync_library_changed();
+        // Check DB <-> ledger consistency invariants.
+        let list = saved::list(&link.db);
+        let ledger = load_ledger(&link.db);
+        let mut seen = HashSet::new();
+        for item in &list {
+            let key = item_key(item.kind, &item.id);
+            assert!(seen.insert(key.clone()), "duplicate canonical key in native_saved: {key}");
+            assert!(ledger.items.contains_key(&key), "missing ledger.items entry for {key}");
+            assert!(!ledger.removed.contains_key(&key), "key in both saved and removed: {key}");
+        }
+        for (sid, meta) in &ledger.playlists {
+            if let Some(lid) = meta.local_id {
+                assert!(
+                    link.db.local_playlist(lid).is_some(),
+                    "dangling local_id {lid} for sync_id {sid}"
+                );
+            }
+        }
+
+        // Sync full snapshot into a fresh peer and verify exact convergence.
+        let (peer, _, mut peer_rx) = make_session();
+        peer.sync_set_library_sharing("desktop", true);
+        let msgs = {
+            let _held = link.sync();
+            let ledger = load_ledger(&link.db);
+            let mut out = build_item_messages_from(&saved::list(&link.db), &ledger, None, None);
+            out.extend(build_playlist_messages(&link.db, &ledger));
+            out
+        };
+        for m in msgs {
+            peer.on_sync("desktop", &m);
+        }
+        let _ = drain_sync(&mut peer_rx);
+        assert_eq!(canonical_saved_set(&peer.db), canonical_saved_set(&link.db));
+        assert_eq!(ledger_items_btree(&peer.db), ledger_items_btree(&link.db));
+        assert_eq!(ledger_removed_btree(&peer.db), ledger_removed_btree(&link.db));
+        assert_eq!(playlist_state_map(&peer.db), playlist_state_map(&link.db));
+    }
+
+    #[test]
+    fn three_peer_chaos_convergence_with_clock_skew_reordering_and_duplicates() {
+        let mut mesh = Mesh::new(&["desktop", "phoneA", "phoneB"]);
+        let mut rng = XorShift64(0xc0ff_ee20_2612_3101);
+        let mut logical_now = now_ms() + 100_000;
+        let ids = ["desktop", "phoneA", "phoneB"];
+        // Track which (peer, sync_id) playlists own a LOCAL: track.
+        let mut local_owners: HashMap<(String, String), String> = HashMap::new();
+        let mut ever_deleted_sid: HashSet<String> = HashSet::new();
+
+        for round in 0..64usize {
+            logical_now += 1_000;
+            // Randomly toggle online state to create partitions and simultaneous reconnects.
+            let target_id = ids[rng.range(ids.len())];
+            let online = rng.range(100) < 70;
+            mesh.set_online(target_id, online);
+
+            // Pick a peer and mutate its library with clock skew.
+            let actor_id = ids[rng.range(ids.len())];
+            let skewed_now = logical_now + rng.signed(60_000);
+            let actor_db = mesh.peer(actor_id).link.db.clone();
+            match rng.range(5) {
+                0 | 1 => {
+                    let slot = rng.range(12);
+                    let (kind, id) = match slot % 4 {
+                        0 => ("album", format!("MPREb_C{slot}")),
+                        1 => ("artist", format!("UC_C{slot}")),
+                        2 => ("playlist", format!("VLPL_C{slot}")),
+                        _ => ("playlist", format!("PL_C{slot}")),
+                    };
+                    let save = rng.range(2) == 0;
+                    saved::set(&actor_db, &card(kind, &id, &id, None), save);
+                }
+                2 => {
+                    // Create a new local playlist, optionally >150 tracks to force multi-chunking.
+                    let lid = actor_db
+                        .create_local_playlist(
+                            &format!("Chaos {round}"),
+                            (skewed_now / 1000).max(1),
+                        )
+                        .unwrap();
+                    let count = if round % 15 == 0 { 165 } else { rng.range(4) + 1 };
+                    let songs: Vec<(String, String)> = (0..count)
+                        .map(|i| {
+                            let vid = format!("vid_r{round}_{i}");
+                            (
+                                vid.clone(),
+                                json!({ "video_id": vid, "title": vid, "artists": "" }).to_string(),
+                            )
+                        })
+                        .collect();
+                    actor_db
+                        .add_local_playlist_tracks(lid, &songs, (skewed_now / 1000).max(1))
+                        .unwrap();
+                    let local_vid = format!("LOCAL:/{actor_id}/r{round}.mp3");
+                    let local_json =
+                        json!({ "video_id": local_vid, "title": "Local", "artists": "" })
+                            .to_string();
+                    actor_db
+                        .add_local_playlist_tracks(
+                            lid,
+                            &[(local_vid.clone(), local_json)],
+                            (skewed_now / 1000).max(1),
+                        )
+                        .unwrap();
+                    let mut ledger = load_ledger(&actor_db);
+                    let delta = reconcile(&actor_db, &mut ledger, skewed_now);
+                    let created_sid = ledger
+                        .playlists
+                        .iter()
+                        .find_map(|(sid, meta)| (meta.local_id == Some(lid)).then(|| sid.clone()))
+                        .expect("newly created playlist must be in ledger");
+                    local_owners.insert((actor_id.to_string(), created_sid), local_vid);
+                    let msgs =
+                        build_delta_messages(&actor_db, &saved::list(&actor_db), &ledger, &delta);
+                    if mesh.peer(actor_id).online {
+                        mesh.peer(actor_id).link.send_library_msgs_except(None, &msgs);
+                    }
+                    continue;
+                }
+                3 => {
+                    // Edit an existing local playlist (title, description, or add a track).
+                    let pls = actor_db.local_playlists();
+                    if !pls.is_empty() {
+                        let p = &pls[rng.range(pls.len())];
+                        if rng.range(2) == 0 {
+                            let _ = actor_db.edit_local_playlist(
+                                p.id,
+                                Some(&format!("Edited {round}")),
+                                Some(&format!("Desc {actor_id} {round}")),
+                                (skewed_now / 1000).max(1),
+                            );
+                        } else {
+                            let vid = format!("vid_add_{round}");
+                            let j =
+                                json!({ "video_id": vid, "title": vid, "artists": "" }).to_string();
+                            let _ = actor_db.add_local_playlist_tracks(
+                                p.id,
+                                &[(vid, j)],
+                                (skewed_now / 1000).max(1),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    // Delete an existing local playlist.
+                    let pls = actor_db.local_playlists();
+                    if !pls.is_empty() {
+                        let p = &pls[rng.range(pls.len())];
+                        let deleted_sid = load_ledger(&actor_db)
+                            .playlists
+                            .into_iter()
+                            .find_map(|(sid, meta)| (meta.local_id == Some(p.id)).then_some(sid));
+                        if actor_db.delete_local_playlist(p.id).is_ok() {
+                            if let Some(sid) = deleted_sid {
+                                ever_deleted_sid.insert(sid.clone());
+                                local_owners.remove(&(actor_id.to_string(), sid));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sometimes leave local mutation unreconciled to exercise concurrent delta flushing.
+            if rng.range(4) != 0 {
+                let mut ledger = load_ledger(&actor_db);
+                let delta = reconcile(&actor_db, &mut ledger, skewed_now);
+                let msgs =
+                    build_delta_messages(&actor_db, &saved::list(&actor_db), &ledger, &delta);
+                if mesh.peer(actor_id).online {
+                    mesh.peer(actor_id).link.send_library_msgs_except(None, &msgs);
+                }
+            }
+
+            // Occasionally inject a partial multi-chunk playlist and drop the sender.
+            if round % 9 == 0 {
+                let victim = mesh.peer("desktop");
+                victim.link.on_sync(
+                    "phoneA",
+                    &json!({
+                        "kind": "sync_library_playlist",
+                        "sync_id": format!("drop-{round}"),
+                        "title": "Dropped",
+                        "description": "",
+                        "updated_at_ms": skewed_now,
+                        "deleted_at_ms": 0,
+                        "chunk": 0,
+                        "chunks": 2,
+                        "tracks": [],
+                    }),
+                );
+                if rng.range(2) == 0 {
+                    victim.link.sync_peer_offline("phoneA");
+                }
+            }
+
+            mesh.drain_shuffled(&mut rng, 25, 4_000);
+        }
+
+        // Heal network, perform full hellos, drain all messages (with reordering & duplicates).
+        mesh.connect_all_and_hello();
+        mesh.drain_shuffled(&mut rng, 20, 10_000);
+        // Final quiet drain to prove zero infinite relay loops.
+        let extra = mesh.drain_ordered(500);
+        assert_eq!(extra, 0, "expected quiescence after convergence");
+
+        assert_peers_converged(&mesh);
+
+        // Verify LOCAL: track survival on owners and non-leakage on all other peers.
+        for p in &mesh.peers {
+            let ledger = load_ledger(&p.link.db);
+            for (sid, meta) in &ledger.playlists {
+                let Some(lid) = meta.local_id else { continue };
+                let tracks: Vec<String> = p
+                    .link
+                    .db
+                    .local_playlist_tracks(lid)
+                    .into_iter()
+                    .filter_map(|(_, j, _)| {
+                        serde_json::from_str::<innertube::SongItem>(&j).ok().map(|s| s.video_id)
+                    })
+                    .collect();
+                for vid in &tracks {
+                    if vid.starts_with("LOCAL:") {
+                        let prefix = format!("LOCAL:/{}/", p.id);
+                        assert!(
+                            vid.starts_with(&prefix),
+                            "peer {} leaked foreign local track {} in {}",
+                            p.id,
+                            vid,
+                            sid
+                        );
+                    }
+                }
+                if !ever_deleted_sid.contains(sid) {
+                    if let Some(expected_local) = local_owners.get(&(p.id.to_string(), sid.clone()))
+                    {
+                        assert!(
+                            tracks.contains(expected_local),
+                            "peer {} lost its own local track {} in {} (lid={:?}, updated={}, deleted={}, tracks={:?})",
+                            p.id,
+                            expected_local,
+                            sid,
+                            meta.local_id,
+                            meta.updated_at_ms,
+                            meta.deleted_at_ms,
+                            tracks
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_buffer_cap_and_peer_offline_cleanup() {
+        let (link, _, _) = make_session();
+        // Send 45 incomplete multi-chunk playlists from phoneA.
+        for i in 0..45i64 {
+            link.receive_library_playlist(
+                "phoneA",
+                &json!({
+                    "kind": "sync_library_playlist",
+                    "sync_id": format!("cap-a-{i}"),
+                    "title": format!("A{i}"),
+                    "description": "",
+                    "updated_at_ms": 1000 + i,
+                    "deleted_at_ms": 0,
+                    "chunk": 0,
+                    "chunks": 2,
+                    "tracks": [],
+                }),
+            );
+            assert!(link.sync().playlist_chunks.len() <= MAX_CHUNK_BUFFERS);
+        }
+        // Send 1 incomplete 2-chunk playlist from phoneB.
+        link.receive_library_playlist(
+            "phoneB",
+            &json!({
+                "kind": "sync_library_playlist",
+                "sync_id": "keep-b",
+                "title": "From B",
+                "description": "survived",
+                "updated_at_ms": 5000,
+                "deleted_at_ms": 0,
+                "chunk": 0,
+                "chunks": 2,
+                "tracks": [{ "id": "vid_b1", "title": "B1", "artists": [], "duration_s": 90, "video": false }],
+            }),
+        );
+        assert!(link.sync().playlist_chunks.len() <= MAX_CHUNK_BUFFERS);
+
+        // phoneA goes offline -> all phoneA buffers dropped, phoneB kept.
+        link.sync_peer_offline("phoneA");
+        {
+            let s = link.sync();
+            assert!(!s.playlist_chunks.keys().any(|(from, _, _)| from == "phoneA"));
+            assert!(s.playlist_chunks.keys().any(|(from, _, _)| from == "phoneB"));
+        }
+
+        // Complete phoneB's playlist.
+        link.receive_library_playlist(
+            "phoneB",
+            &json!({
+                "kind": "sync_library_playlist",
+                "sync_id": "keep-b",
+                "title": "From B",
+                "description": "survived",
+                "updated_at_ms": 5000,
+                "deleted_at_ms": 0,
+                "chunk": 1,
+                "chunks": 2,
+                "tracks": [{ "id": "vid_b2", "title": "B2", "artists": [], "duration_s": 95, "video": false }],
+            }),
+        );
+        let pls = link.db.local_playlists();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].title, "From B");
+        assert_eq!(pls[0].description, "survived");
+        assert_eq!(link.db.local_playlist_tracks(pls[0].id).len(), 2);
+    }
+
+    #[test]
+    fn cross_platform_playlist_hash_vector() {
+        assert_eq!(
+            playlist_hash("Road trip", "", &["vid_1".into(), "vid_2".into()]),
+            "374d72a1bc0b1153"
+        );
+        assert_eq!(
+            playlist_hash("Road trip", "Weekend drive", &["vid_1".into(), "vid_2".into()]),
+            "db83dbf8e97e759a"
+        );
+        assert_eq!(
+            playlist_hash(
+                "Café Mix 🎵",
+                "Música & chill — 2026",
+                &["dQw4w9WgXcQ".into(), "abc-123_XYZ".into()]
+            ),
+            "008a065130ea9b70"
+        );
     }
 }
