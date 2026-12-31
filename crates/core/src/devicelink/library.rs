@@ -248,10 +248,6 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
     delta
 }
 
-fn build_item_messages(db: &Db, ledger: &LibraryLedger) -> Vec<Value> {
-    build_item_messages_from(&saved::list(db), ledger, None, None)
-}
-
 fn build_item_messages_from(
     local_items: &[BrowseItem],
     ledger: &LibraryLedger,
@@ -470,7 +466,41 @@ fn browse_item_from_wire(v: &Value) -> Option<(String, String, BrowseItem, i64)>
     Some((kind.to_string(), canon, item, at_ms))
 }
 
+fn build_delta_messages(
+    db: &Db,
+    local_items: &[BrowseItem],
+    ledger: &LibraryLedger,
+    delta: &ReconcileDelta,
+) -> Vec<Value> {
+    let mut out = if delta.items.is_empty() && delta.removed.is_empty() {
+        Vec::new()
+    } else {
+        build_item_messages_from(local_items, ledger, Some(&delta.items), Some(&delta.removed))
+    };
+    if !delta.playlists.is_empty() {
+        let ids: Vec<&str> = delta.playlists.iter().map(String::as_str).collect();
+        out.extend(build_playlist_messages_for(db, ledger, &ids));
+    }
+    out
+}
+
 impl LinkSession {
+    fn send_library_msgs_except(&self, exclude: Option<&str>, msgs: &[Value]) {
+        if msgs.is_empty() {
+            return;
+        }
+        let targets: Vec<String> = self
+            .listeners(|h| h.library, false)
+            .into_iter()
+            .filter(|id| exclude.is_none_or(|ex| id != ex) && self.sharing_library(id))
+            .collect();
+        for to in targets {
+            for m in msgs {
+                self.send_to(&to, m.clone());
+            }
+        }
+    }
+
     /// Seed the library ledger once at startup so pre-existing items get epoch timestamps
     /// before any offline removal happens.
     pub fn seed_library(&self) {
@@ -481,63 +511,50 @@ impl LinkSession {
 
     /// Push the full reconciled library to one peer (called after mutual opt-in).
     pub(super) fn send_library(&self, to: &str) {
-        let msgs = {
+        let (msgs, other_delta_msgs) = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
-            reconcile(&self.db, &mut ledger, now_ms());
-            let mut out = build_item_messages(&self.db, &ledger);
+            let delta = reconcile(&self.db, &mut ledger, now_ms());
+            let local_items = saved::list(&self.db);
+            let mut out = build_item_messages_from(&local_items, &ledger, None, None);
             out.extend(build_playlist_messages(&self.db, &ledger));
-            out
+            let other_delta = if delta.is_empty() {
+                Vec::new()
+            } else {
+                build_delta_messages(&self.db, &local_items, &ledger, &delta)
+            };
+            (out, other_delta)
         };
         for m in msgs {
             self.send_to(to, m);
         }
+        self.send_library_msgs_except(Some(to), &other_delta_msgs);
     }
 
     /// Reconcile local library changes and push only the changed delta to mutually opted-in peers.
     pub fn sync_library_changed(&self) {
-        let targets = self.listeners(|h| h.library, false);
-        let targets: Vec<String> =
-            targets.into_iter().filter(|id| self.sharing_library(id)).collect();
         let msgs = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
             let delta = reconcile(&self.db, &mut ledger, now_ms());
-            if delta.is_empty() || targets.is_empty() {
+            if delta.is_empty() {
                 return;
             }
-            let mut out = if delta.items.is_empty() && delta.removed.is_empty() {
-                Vec::new()
-            } else {
-                build_item_messages_from(
-                    &saved::list(&self.db),
-                    &ledger,
-                    Some(&delta.items),
-                    Some(&delta.removed),
-                )
-            };
-            if !delta.playlists.is_empty() {
-                let ids: Vec<&str> = delta.playlists.iter().map(String::as_str).collect();
-                out.extend(build_playlist_messages_for(&self.db, &ledger, &ids));
-            }
-            out
+            build_delta_messages(&self.db, &saved::list(&self.db), &ledger, &delta)
         };
-        for to in targets {
-            for m in &msgs {
-                self.send_to(&to, m.clone());
-            }
-        }
+        self.send_library_msgs_except(None, &msgs);
     }
 
     /// Merge incoming `sync_library_items` into `native_saved` and the ledger.
     /// Integrity-first, then epoch: adds for items not tombstoned (or newer/equal to tombstone)
     /// are kept; removals only drop items when strictly newer than the local save epoch.
     pub(super) fn receive_library_items(&self, from: &str, a: &Value) {
-        let (db_changed, relay_msgs) = {
+        let (db_changed, relay_other, local_msgs) = {
             let _held = self.sync();
             let now = now_ms();
             let mut saved_changed = false;
-            let mut relay = None;
+            let mut relay_other = Vec::new();
+            let mut local_msgs = Vec::new();
             if self
                 .db
                 .update_two_settings(saved::KEY, LIBRARY_LEDGER, |raw_s, raw_l| {
@@ -545,10 +562,11 @@ impl LinkSession {
                         raw_s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
                     let mut ledger: LibraryLedger =
                         raw_l.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-                    let mut delta = ReconcileDelta::default();
+                    let mut local_delta = ReconcileDelta::default();
                     let before_rem = ledger.removed.len();
-                    reconcile_saved_in_mem(&list, &mut ledger, now, &mut delta);
-                    let mut ledger_changed = !delta.is_empty() || ledger.removed.len() < before_rem;
+                    reconcile_saved_in_mem(&list, &mut ledger, now, &mut local_delta);
+                    let trimmed = ledger.removed.len() < before_rem;
+                    let mut remote_ledger_changed = false;
 
                     if let Some(items) = a.get("items").and_then(Value::as_array) {
                         for raw in items {
@@ -572,10 +590,10 @@ impl LinkSession {
                                 let next_ts = local_saved.max(at_ms);
                                 if ledger.items.get(&key).copied() != Some(next_ts) {
                                     ledger.items.insert(key.clone(), next_ts);
-                                    ledger_changed = true;
+                                    remote_ledger_changed = true;
                                 }
                                 if ledger.removed.remove(&key).is_some() {
-                                    ledger_changed = true;
+                                    remote_ledger_changed = true;
                                 }
                             }
                         }
@@ -617,22 +635,33 @@ impl LinkSession {
                                     saved_changed = true;
                                 }
                                 if ledger.items.remove(&key).is_some() {
-                                    ledger_changed = true;
+                                    remote_ledger_changed = true;
                                 }
                                 let next_ts = local_removed.max(at_ms);
                                 if ledger.removed.get(&key).copied() != Some(next_ts) {
                                     ledger.removed.insert(key, next_ts);
-                                    ledger_changed = true;
+                                    remote_ledger_changed = true;
                                 }
                             }
                         }
                     }
 
+                    let remote_changed = saved_changed || remote_ledger_changed;
+                    let ledger_changed =
+                        !local_delta.is_empty() || trimmed || remote_ledger_changed;
                     if ledger_changed {
                         trim_tombstones(&mut ledger.removed);
                     }
-                    if saved_changed || ledger_changed {
-                        relay = Some(build_item_messages_from(&list, &ledger, None, None));
+                    if remote_changed {
+                        relay_other = build_item_messages_from(&list, &ledger, None, None);
+                    }
+                    if !local_delta.is_empty() {
+                        local_msgs = build_item_messages_from(
+                            &list,
+                            &ledger,
+                            Some(&local_delta.items),
+                            Some(&local_delta.removed),
+                        );
                     }
                     let new_saved =
                         saved_changed.then(|| serde_json::to_string(&list).ok()).flatten();
@@ -642,25 +671,26 @@ impl LinkSession {
                 })
                 .is_err()
             {
-                (false, None)
+                (false, Vec::new(), Vec::new())
             } else {
-                (saved_changed, relay)
+                (saved_changed, relay_other, local_msgs)
             }
         };
         if db_changed {
             let _ = self.app.emit("link-sync-library", json!({}));
         }
-        if let Some(msgs) = relay_msgs {
-            let targets: Vec<String> = self
-                .listeners(|h| h.library, false)
-                .into_iter()
-                .filter(|id| id != from && self.sharing_library(id))
-                .collect();
-            for to in targets {
-                for m in &msgs {
-                    self.send_to(&to, m.clone());
+        if !relay_other.is_empty() {
+            self.send_library_msgs_except(Some(from), &relay_other);
+            if !local_msgs.is_empty()
+                && self.sharing_library(from)
+                && self.listeners(|h| h.library, false).iter().any(|id| id == from)
+            {
+                for m in &local_msgs {
+                    self.send_to(from, m.clone());
                 }
             }
+        } else if !local_msgs.is_empty() {
+            self.send_library_msgs_except(None, &local_msgs);
         }
     }
 
@@ -733,10 +763,17 @@ impl LinkSession {
             return;
         };
 
-        let (db_changed, relay_msgs) = {
+        let (db_changed, relay_msgs, local_delta_msgs) = {
             let _held = self.sync();
             let mut ledger = load_ledger(&self.db);
-            reconcile(&self.db, &mut ledger, now_ms());
+            let mut local_delta = reconcile(&self.db, &mut ledger, now_ms());
+            let flush_local = |db: &Db, ledger: &LibraryLedger, delta: &ReconcileDelta| {
+                if delta.is_empty() {
+                    Vec::new()
+                } else {
+                    build_delta_messages(db, &saved::list(db), ledger, delta)
+                }
+            };
             let local_meta = ledger.playlists.get(&sync_id).cloned().unwrap_or_default();
             let is_delete = assembled_deleted_at_ms > updated_at_ms;
             let (final_title, parsed, remote_hash) = if is_delete {
@@ -759,9 +796,8 @@ impl LinkSession {
                 assembled_deleted_at_ms,
                 &remote_hash,
             ) {
-                return;
-            }
-            if is_delete {
+                (false, Vec::new(), flush_local(&self.db, &ledger, &local_delta))
+            } else if is_delete {
                 ledger.playlists.insert(
                     sync_id.clone(),
                     PlaylistMeta {
@@ -771,18 +807,27 @@ impl LinkSession {
                         hash: String::new(),
                     },
                 );
-                let Ok(ledger_json) = serde_json::to_string(&ledger) else { return };
-                let Ok(removed) = self.db.sync_delete_local_playlist_with_ledger(
-                    local_meta.local_id,
-                    LIBRARY_LEDGER,
-                    &ledger_json,
-                ) else {
-                    return;
-                };
-                let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
-                (removed, relay)
+                let applied = serde_json::to_string(&ledger).ok().and_then(|ledger_json| {
+                    self.db
+                        .sync_delete_local_playlist_with_ledger(
+                            local_meta.local_id,
+                            LIBRARY_LEDGER,
+                            &ledger_json,
+                        )
+                        .ok()
+                });
+                match applied {
+                    Some(removed) => {
+                        local_delta.playlists.remove(&sync_id);
+                        let relay =
+                            build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
+                        (removed, relay, flush_local(&self.db, &ledger, &local_delta))
+                    }
+                    None => (false, Vec::new(), flush_local(&self.db, &ledger, &local_delta)),
+                }
             } else {
                 let now_s = (updated_at_ms / 1000).max(1);
+                let prev_ledger = ledger.clone();
                 let upserted = self.db.sync_upsert_local_playlist_with_ledger(
                     local_meta.local_id,
                     final_title,
@@ -803,28 +848,24 @@ impl LinkSession {
                         serde_json::to_string(&ledger).ok()
                     },
                 );
-                if upserted.is_err() {
-                    return;
+                match upserted {
+                    Ok(_) => {
+                        local_delta.playlists.remove(&sync_id);
+                        let relay =
+                            build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
+                        (true, relay, flush_local(&self.db, &ledger, &local_delta))
+                    }
+                    Err(_) => {
+                        (false, Vec::new(), flush_local(&self.db, &prev_ledger, &local_delta))
+                    }
                 }
-                let relay = build_playlist_messages_for(&self.db, &ledger, &[sync_id.as_str()]);
-                (true, relay)
             }
         };
         if db_changed {
             let _ = self.app.emit("link-sync-library", json!({}));
         }
-        if !relay_msgs.is_empty() {
-            let targets: Vec<String> = self
-                .listeners(|h| h.library, false)
-                .into_iter()
-                .filter(|id| id != from && self.sharing_library(id))
-                .collect();
-            for to in targets {
-                for m in &relay_msgs {
-                    self.send_to(&to, m.clone());
-                }
-            }
-        }
+        self.send_library_msgs_except(Some(from), &relay_msgs);
+        self.send_library_msgs_except(None, &local_delta_msgs);
     }
 }
 
