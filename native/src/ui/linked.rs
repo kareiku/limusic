@@ -58,10 +58,8 @@ pub fn on_event(name: &str, v: &Value, cx: &mut App) {
 fn refresh_library(cx: &mut App) {
     let st = nav::state(cx);
     let saved = limusic_core::saved::list(&st.db);
-    let local = crate::model::local_playlists(&st);
     cx.global::<nav::Ui>().library.clone().update(cx, |l, cx| {
         l.sync_saved(saved);
-        l.set_local(local);
         cx.notify();
     });
     super::rating::reindex(cx);

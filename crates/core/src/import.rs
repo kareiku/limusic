@@ -1416,7 +1416,6 @@ async fn make_playlist(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| failed(&e))?;
         state.db.add_local_playlist_tracks(id, &rows, now_secs()).map_err(|e| failed(&e))?;
-        state.link.sync_library_changed();
         return Ok((format!("{LOCAL_PLAYLIST_PREFIX}{id}"), rows.len()));
     }
     let client = metadata_client(state).map_err(Halt::Failed)?;
@@ -1816,7 +1815,6 @@ fn apply_local(
         let ids: Vec<i64> = sorted.iter().filter_map(|(_, r)| r.parse().ok()).collect();
         state.db.order_local_playlist(key, &ids, now_secs()).map_err(db_err)?;
     }
-    state.link.sync_library_changed();
     Ok(added)
 }
 

@@ -801,7 +801,6 @@ impl LinkSession {
         let mut alone = false;
         // Sync goes out once the lock is let go: a peer that came online, or a `sync_*` action.
         let mut hello: Option<String> = None;
-        let mut offline: Option<String> = None;
         let mut sync: Option<(String, serde_json::Value)> = None;
         // `seen` changed and goes to the database.
         let mut seen = false;
@@ -861,7 +860,6 @@ impl LinkSession {
                     }
                     // The last other device unlinked itself: same as unlinking it from here.
                     alone = inner.others() == 0 && inner.pair.is_none() && !inner.want_pair;
-                    offline = Some(user_id);
                 }
                 ServerMessage::UserDisconnected { user_id } => {
                     if user_id == inner.room.host_id {
@@ -870,8 +868,7 @@ impl LinkSession {
                     }
                     inner.saw(&user_id);
                     seen = true;
-                    set_online(&mut inner.room.users, &user_id, false);
-                    offline = Some(user_id);
+                    set_online(&mut inner.room.users, &user_id, false)
                 }
                 ServerMessage::UserReconnected { user_id } => {
                     if user_id == inner.room.host_id {
@@ -971,9 +968,6 @@ impl LinkSession {
         if alone {
             self.forget();
             return true;
-        }
-        if let Some(id) = offline {
-            self.sync_peer_offline(&id);
         }
         if let Some(id) = hello {
             self.sync_hello(&id, true);
