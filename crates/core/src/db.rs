@@ -1790,6 +1790,159 @@ impl Db {
         tx.commit()
     }
 
+    /// Every local playlist with its `updated_at` unix timestamp (for device-link library sync).
+    pub fn local_playlists_with_times(&self) -> Vec<(LocalPlaylist, i64)> {
+        let conn = self.0.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.id, p.title, p.description,
+                    (SELECT COUNT(*) FROM local_playlist_tracks t WHERE t.playlist_id = p.id),
+                    (SELECT song_json FROM local_playlist_tracks t WHERE t.playlist_id = p.id
+                     ORDER BY t.pos, t.id LIMIT 1),
+                    p.updated_at
+             FROM local_playlists p
+             ORDER BY p.updated_at DESC, p.id DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    LocalPlaylist {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        description: r.get(2)?,
+                        count: r.get(3)?,
+                        first_song: r.get(4)?,
+                    },
+                    r.get(5)?,
+                ))
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    /// Create or replace a synced local playlist (preserving `LOCAL:` tracks) and persist the
+    /// library sync ledger in one SQLite transaction so a crash cannot duplicate the playlist.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_upsert_local_playlist_with_ledger(
+        &self,
+        existing_id: Option<i64>,
+        title: &str,
+        description: &str,
+        shareable_songs: &[(String, String)],
+        now: i64,
+        ledger_key: &str,
+        make_ledger: impl FnOnce(i64) -> Option<String>,
+    ) -> rusqlite::Result<i64> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = match existing_id {
+            Some(eid) => {
+                let updated = tx.execute(
+                    "UPDATE local_playlists SET title = ?1, description = ?2, updated_at = ?3 \
+                     WHERE id = ?4",
+                    rusqlite::params![title, description, now, eid],
+                )?;
+                if updated > 0 {
+                    eid
+                } else {
+                    tx.execute(
+                        "INSERT INTO local_playlists(title, description, created_at, updated_at) \
+                         VALUES(?1, ?2, ?3, ?3)",
+                        rusqlite::params![title, description, now],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO local_playlists(title, description, created_at, updated_at) \
+                     VALUES(?1, ?2, ?3, ?3)",
+                    rusqlite::params![title, description, now],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        let local_rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT video_id, song_json, added_at FROM local_playlist_tracks \
+                 WHERE playlist_id = ?1 AND video_id LIKE 'LOCAL:%' ORDER BY pos, id",
+            )?;
+            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [id])?;
+        let mut pos = 0i64;
+        for (video_id, json) in shareable_songs {
+            if video_id.starts_with("LOCAL:") {
+                continue;
+            }
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, now, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        for (video_id, json, added_at) in local_rows {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, video_id, json, added_at, pos],
+            )?;
+            if n > 0 {
+                pos += 1;
+            }
+        }
+        if let Some(ledger_json) = make_ledger(id) {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![ledger_key, ledger_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Delete a synced local playlist (if present) and persist its tombstone in the library sync
+    /// ledger in one SQLite transaction.
+    pub(crate) fn sync_delete_local_playlist_with_ledger(
+        &self,
+        id: Option<i64>,
+        ledger_key: &str,
+        ledger_json: &str,
+    ) -> rusqlite::Result<bool> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut removed = false;
+        if let Some(lid) = id {
+            tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [lid])?;
+            let n = tx.execute("DELETE FROM local_playlists WHERE id = ?1", [lid])?;
+            let gone = format!("{}{lid}", crate::state::LOCAL_PLAYLIST_PREFIX);
+            crate::recents::forget_in(&tx, &gone)?;
+            crate::shortcuts::forget_in(&tx, &gone)?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![crate::pages::cover_key(&gone)],
+            )?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![crate::pages::import_source_key(&gone)],
+            )?;
+            removed = n > 0;
+        }
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![ledger_key, ledger_json],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     // --- local music library (local.rs) -------------------------------------------------------
 
     /// Every known file with its recorded mtime — the scanner re-reads tags only where it differs.

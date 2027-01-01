@@ -66,6 +66,8 @@ pub(super) struct SyncState {
     /// The UI's recent searches (`{items, removed, cleared_at_ms}`) and look, as last pushed.
     searches: Option<Value>,
     look: Option<Value>,
+    /// In-flight multi-chunk `sync_library_playlist` transfers keyed by `(from, sync_id, updated_at_ms)`.
+    pub(super) playlist_chunks: HashMap<(String, String, i64), super::library::PlaylistChunkBuffer>,
 }
 
 impl LinkSession {
@@ -160,6 +162,12 @@ impl LinkSession {
         let mut s = self.sync();
         s.heard.clear();
         s.sent_up_to.clear();
+        s.playlist_chunks.clear();
+    }
+
+    /// A peer went offline or left: drop any incomplete multi-chunk playlist buffers from it.
+    pub(super) fn sync_peer_offline(&self, id: &str) {
+        self.sync().playlist_chunks.retain(|(from, _, _), _| from != id);
     }
 
     /// The link is gone: nothing is owed to its devices any more. The mirrors stay, the UI pushed
@@ -170,6 +178,7 @@ impl LinkSession {
             Some(id) => {
                 s.heard.remove(id);
                 s.sent_up_to.remove(id);
+                s.playlist_chunks.retain(|(from, _, _), _| from != id);
                 if s.prompt.as_deref() == Some(id) {
                     s.prompt = None;
                 }
@@ -181,6 +190,7 @@ impl LinkSession {
             None => {
                 s.heard.clear();
                 s.sent_up_to.clear();
+                s.playlist_chunks.clear();
                 s.prompt = None;
                 self.db.delete_setting(PEERS);
             }
@@ -257,6 +267,7 @@ impl LinkSession {
                 let _ = self.app.emit("link-sync-searches", a);
             }
             "sync_library_items" if sharing_lib => self.receive_library_items(from, a),
+            "sync_library_playlist" if sharing_lib => self.receive_library_playlist(from, a),
             "sync_theme" if self.match_theme() => {
                 let at = a.get("at_ms").and_then(Value::as_i64).unwrap_or(0);
                 let newer = {
@@ -425,14 +436,15 @@ impl LinkSession {
 }
 
 /// A YouTube video id as the wire may carry one: never a local file's path.
-fn video_id_ok(id: &str) -> bool {
+pub(super) fn video_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Serialize a stored `SongItem` JSON string into the wire song object shared by `sync_plays`.
-fn song_to_wire(song_json: &str) -> Option<Value> {
+/// Serialize a stored `SongItem` JSON string into the wire song object shared by `sync_plays`
+/// and `sync_library_playlist`.
+pub(super) fn song_to_wire(song_json: &str) -> Option<Value> {
     let s: SongItem = serde_json::from_str(song_json).ok()?;
     if !video_id_ok(&s.video_id) {
         return None;
@@ -473,7 +485,7 @@ fn song_to_wire(song_json: &str) -> Option<Value> {
 }
 
 /// Deserialize a wire song object into `(video_id, song_json)`.
-fn song_from_wire(song: &Value) -> Option<(String, String)> {
+pub(super) fn song_from_wire(song: &Value) -> Option<(String, String)> {
     let id = song.get("id")?.as_str()?.trim();
     if !video_id_ok(id) {
         return None;

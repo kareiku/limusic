@@ -276,6 +276,7 @@ fn toggle_local_playlist(
             .db
             .remove_local_playlist_tracks(key, &[row], now)
             .map_err(|e| ToggleError::Other(db_err(e)))?;
+        state.link.sync_library_changed();
         let row_str = row.to_string();
         emit_playlist_toggle(state, playlist_id, song, false, Some(&row_str));
         Ok(toggled(false))
@@ -287,6 +288,7 @@ fn toggle_local_playlist(
             .db
             .add_local_playlist_tracks(key, &[(row_song.video_id, json)], now)
             .map_err(|e| ToggleError::Other(db_err(e)))?;
+        state.link.sync_library_changed();
         emit_playlist_toggle(state, playlist_id, song, true, None);
         Ok(toggled(true))
     }

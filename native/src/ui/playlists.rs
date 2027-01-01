@@ -371,6 +371,7 @@ pub(super) fn import_file(path: PathBuf, cx: &mut App) {
 
 fn imported(done: limusic_core::m3u::Imported, cx: &mut App) {
     let st = nav::state(cx);
+    st.link.sync_library_changed();
     let library = cx.global::<nav::Ui>().library.clone();
     library.update(cx, |l, cx| {
         l.set_local(crate::model::local_playlists(&st));
