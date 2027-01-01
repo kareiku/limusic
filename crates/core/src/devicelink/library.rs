@@ -57,6 +57,130 @@ pub(super) struct LibraryLedger {
     pub(super) playlists: HashMap<String, PlaylistMeta>,
 }
 
+/// Base-62 alphabet in strictly ascending ASCII order for lexicographical fractional indexing.
+const FRAC_DIGITS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// Maximum allowed length of a fractional indexing position key.
+const MAX_FRAC_KEY_LEN: usize = 128;
+
+fn frac_digit_val(b: u8) -> Option<usize> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as usize),
+        b'A'..=b'Z' => Some((b - b'A') as usize + 10),
+        b'a'..=b'z' => Some((b - b'a') as usize + 36),
+        _ => None,
+    }
+}
+
+pub(super) fn frac_key_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_FRAC_KEY_LEN
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !s.ends_with('0')
+}
+
+/// Generate a base-62 fractional indexing key strictly between `before` and `after`.
+/// If `before >= after`, treats `after` as `None` (append after `before`).
+pub(super) fn frac_between(before: Option<&str>, after: Option<&str>) -> String {
+    let eff_after = match (before, after) {
+        (Some(a), Some(b)) if a >= b => None,
+        (_, b) => b,
+    };
+    let a_bytes = before.map(str::as_bytes).unwrap_or(&[]);
+    let b_bytes = eff_after.map(str::as_bytes).unwrap_or(&[]);
+    let mut after_open = eff_after.is_none();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while out.len() < MAX_FRAC_KEY_LEN {
+        let lo = a_bytes.get(i).and_then(|&b| frac_digit_val(b)).unwrap_or(0);
+        let hi = if after_open {
+            62
+        } else {
+            b_bytes.get(i).and_then(|&b| frac_digit_val(b)).unwrap_or(0)
+        };
+        if hi > lo + 1 {
+            let mid = (lo + hi) / 2;
+            out.push(FRAC_DIGITS[mid] as char);
+            return out;
+        }
+        out.push(FRAC_DIGITS[lo] as char);
+        if hi == lo + 1 {
+            after_open = true;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Generate `n` evenly spaced fractional indexing keys strictly between `before` and `after`.
+pub(super) fn frac_keys_n(before: Option<&str>, after: Option<&str>, n: usize) -> Vec<String> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    fn fill(before: Option<&str>, after: Option<&str>, n: usize, out: &mut Vec<String>) {
+        if n == 0 {
+            return;
+        }
+        let mid = n / 2;
+        let key = frac_between(before, after);
+        fill(before, Some(&key), mid, out);
+        let right_after = after;
+        out.push(key);
+        let key_ref = out.last().unwrap().clone();
+        fill(Some(&key_ref), right_after, n - mid - 1, out);
+    }
+    fill(before, after, n, &mut out);
+    out
+}
+
+/// Indices into `items` forming a Longest Increasing Subsequence (strictly ascending).
+fn lis_keep_indices(items: &[(&str, &str)]) -> Vec<usize> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        let mut lo = 0usize;
+        let mut hi = tails.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if items[tails[mid]] < items[i] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 {
+            prev[i] = Some(tails[lo - 1]);
+        }
+        if lo == tails.len() {
+            tails.push(i);
+        } else {
+            tails[lo] = i;
+        }
+    }
+    let mut res = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        res.push(idx);
+        cur = prev[idx];
+    }
+    res.reverse();
+    res
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TrackMeta {
+    #[serde(default)]
+    pub(super) added_at_ms: i64,
+    #[serde(default)]
+    pub(super) pos: String,
+    #[serde(default)]
+    pub(super) pos_updated_at_ms: i64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PlaylistMeta {
     /// Local DB playlist id, or None if deleted.
@@ -66,15 +190,9 @@ pub(super) struct PlaylistMeta {
     pub(super) meta_updated_at_ms: i64,
     #[serde(default)]
     pub(super) meta_hash: String,
+    /// Shareable video_id -> TrackMeta (membership + fractional position)
     #[serde(default)]
-    pub(super) order_updated_at_ms: i64,
-    #[serde(default)]
-    pub(super) order: Vec<String>,
-    #[serde(default)]
-    pub(super) order_hash: String,
-    /// Shareable video_id -> added_at_ms
-    #[serde(default)]
-    pub(super) tracks: HashMap<String, i64>,
+    pub(super) tracks: HashMap<String, TrackMeta>,
     /// Shareable video_id -> removed_at_ms
     #[serde(default)]
     pub(super) removed_tracks: HashMap<String, i64>,
@@ -87,8 +205,6 @@ pub(super) struct PlaylistChunkBuffer {
     pub(super) title: String,
     pub(super) description: String,
     pub(super) meta_updated_at_ms: i64,
-    pub(super) order_updated_at_ms: i64,
-    pub(super) order: Vec<String>,
     pub(super) deleted_at_ms: i64,
     pub(super) removed_tracks: Vec<(String, i64)>,
     pub(super) chunks: usize,
@@ -99,10 +215,8 @@ pub(super) struct PlaylistChunkBuffer {
 struct IncomingPlaylist {
     meta_updated_at_ms: i64,
     meta_hash: String,
-    order_updated_at_ms: i64,
-    order: Vec<String>,
-    order_hash: String,
-    tracks: Vec<(String, i64, String)>,
+    /// `(video_id, added_at_ms, pos, pos_updated_at_ms, song_json)`
+    tracks: Vec<(String, i64, String, i64, String)>,
     removed_tracks: Vec<(String, i64)>,
     deleted_at_ms: i64,
 }
@@ -146,13 +260,10 @@ fn playlist_meta_hash(title: &str, description: &str) -> String {
     fnv1a_hex(&[title, description])
 }
 
-fn playlist_order_hash(order: &[String]) -> String {
-    fnv1a_hex(order)
-}
-
 fn playlist_alive_ts(meta: &PlaylistMeta) -> i64 {
-    let max_track = meta.tracks.values().copied().max().unwrap_or(0);
-    meta.meta_updated_at_ms.max(meta.order_updated_at_ms).max(max_track)
+    let max_track =
+        meta.tracks.values().map(|t| t.added_at_ms.max(t.pos_updated_at_ms)).max().unwrap_or(0);
+    meta.meta_updated_at_ms.max(max_track)
 }
 
 fn playlist_is_alive(meta: &PlaylistMeta) -> bool {
@@ -160,33 +271,18 @@ fn playlist_is_alive(meta: &PlaylistMeta) -> bool {
 }
 
 fn playlist_wire_updated_at(meta: &PlaylistMeta) -> i64 {
-    let max_track = meta.tracks.values().copied().max().unwrap_or(0);
+    let max_track =
+        meta.tracks.values().map(|t| t.added_at_ms.max(t.pos_updated_at_ms)).max().unwrap_or(0);
     let max_rem = meta.removed_tracks.values().copied().max().unwrap_or(0);
-    meta.meta_updated_at_ms
-        .max(meta.order_updated_at_ms)
-        .max(meta.deleted_at_ms)
-        .max(max_track)
-        .max(max_rem)
-        .max(1)
+    meta.meta_updated_at_ms.max(meta.deleted_at_ms).max(max_track).max(max_rem).max(1)
 }
 
-/// Deterministic ordered shareable track IDs: `order` filtered to live `tracks`, followed by
-/// any remaining live `tracks` sorted by `(added_at_ms ASC, video_id ASC)`.
-fn resolve_playlist_order(order: &[String], tracks: &HashMap<String, i64>) -> Vec<String> {
-    let mut out = Vec::with_capacity(tracks.len());
-    let mut seen = HashSet::with_capacity(tracks.len());
-    for id in order {
-        if tracks.contains_key(id) && seen.insert(id.clone()) {
-            out.push(id.clone());
-        }
-    }
-    let mut extras: Vec<(i64, &String)> =
-        tracks.iter().filter(|(id, _)| !seen.contains(*id)).map(|(id, &ts)| (ts, id)).collect();
-    extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    for (_, id) in extras {
-        out.push(id.clone());
-    }
-    out
+/// Deterministic ordered shareable track IDs sorted by `(pos ASC, video_id ASC)`.
+fn resolve_playlist_order(tracks: &HashMap<String, TrackMeta>) -> Vec<String> {
+    let mut entries: Vec<(&str, &str)> =
+        tracks.iter().map(|(id, t)| (t.pos.as_str(), id.as_str())).collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    entries.into_iter().map(|(_, id)| id.to_string()).collect()
 }
 
 fn trim_tombstones(map: &mut HashMap<String, i64>, cap: usize) {
@@ -295,21 +391,12 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
                     changed = true;
                 }
                 let present_set: HashSet<&String> = shareable_ids.iter().collect();
-                for vid in &shareable_ids {
-                    if let Some(old_rem) = meta.removed_tracks.remove(vid) {
-                        let ts = epoch.max(old_rem.saturating_add(1)).max(1);
-                        meta.tracks.insert(vid.clone(), ts);
-                        changed = true;
-                    } else if !meta.tracks.contains_key(vid) {
-                        meta.tracks.insert(vid.clone(), epoch);
-                        changed = true;
-                    }
-                }
                 let gone: Vec<String> =
                     meta.tracks.keys().filter(|k| !present_set.contains(*k)).cloned().collect();
                 for vid in gone {
-                    if let Some(old_add) = meta.tracks.remove(&vid) {
-                        let ts = epoch.max(old_add.saturating_add(1)).max(1);
+                    if let Some(old_t) = meta.tracks.remove(&vid) {
+                        let prev = old_t.added_at_ms.max(old_t.pos_updated_at_ms);
+                        let ts = epoch.max(prev.saturating_add(1)).max(1);
                         meta.removed_tracks.insert(vid, ts);
                         changed = true;
                     }
@@ -319,14 +406,73 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
                 if meta.removed_tracks.len() < before_tr {
                     trimmed = true;
                 }
-                let expected = resolve_playlist_order(&meta.order, &meta.tracks);
-                if shareable_ids != expected {
-                    let prev = meta.order_updated_at_ms.max(meta.deleted_at_ms);
-                    meta.order_updated_at_ms = epoch.max(prev.saturating_add(1)).max(1);
-                    meta.order = shareable_ids;
-                    meta.order_hash = playlist_order_hash(&meta.order);
-                    changed = true;
+
+                // Compute LIS over surviving tracks that already have valid fractional keys.
+                let existing_indices: Vec<(usize, &str, &str)> = shareable_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, vid)| {
+                        let t = meta.tracks.get(vid)?;
+                        frac_key_ok(&t.pos).then_some((idx, t.pos.as_str(), vid.as_str()))
+                    })
+                    .collect();
+                let lis_pairs: Vec<(&str, &str)> =
+                    existing_indices.iter().map(|&(_, pos, vid)| (pos, vid)).collect();
+                let lis_sub = lis_keep_indices(&lis_pairs);
+                let mut is_anchor = vec![false; shareable_ids.len()];
+                for sub_i in lis_sub {
+                    is_anchor[existing_indices[sub_i].0] = true;
                 }
+
+                // Assign minimal fractional keys to contiguous non-anchor runs (adds + moves).
+                let mut pos_updates: Vec<(usize, String)> = Vec::new();
+                let mut idx = 0usize;
+                while idx < shareable_ids.len() {
+                    if is_anchor[idx] {
+                        idx += 1;
+                        continue;
+                    }
+                    let start = idx;
+                    while idx < shareable_ids.len() && !is_anchor[idx] {
+                        idx += 1;
+                    }
+                    let left_pos = if start > 0 {
+                        meta.tracks.get(&shareable_ids[start - 1]).map(|t| t.pos.as_str())
+                    } else {
+                        None
+                    };
+                    let right_pos = if idx < shareable_ids.len() {
+                        meta.tracks.get(&shareable_ids[idx]).map(|t| t.pos.as_str())
+                    } else {
+                        None
+                    };
+                    let keys = frac_keys_n(left_pos, right_pos, idx - start);
+                    for (offset, key) in keys.into_iter().enumerate() {
+                        pos_updates.push((start + offset, key));
+                    }
+                }
+
+                for (i, new_pos) in pos_updates {
+                    let vid = &shareable_ids[i];
+                    if let Some(old_t) = meta.tracks.get_mut(vid) {
+                        let prev = old_t.pos_updated_at_ms.max(meta.deleted_at_ms);
+                        old_t.pos = new_pos;
+                        old_t.pos_updated_at_ms = epoch.max(prev.saturating_add(1)).max(1);
+                        changed = true;
+                    } else {
+                        let added_at_ms = if let Some(old_rem) = meta.removed_tracks.remove(vid) {
+                            epoch.max(old_rem.saturating_add(1)).max(1)
+                        } else {
+                            epoch
+                        };
+                        meta.tracks.insert(
+                            vid.clone(),
+                            TrackMeta { added_at_ms, pos: new_pos, pos_updated_at_ms: added_at_ms },
+                        );
+                        changed = true;
+                    }
+                }
+
                 if changed {
                     delta.playlists.insert(sync_id.clone());
                 }
@@ -334,18 +480,20 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
         } else {
             let sync_id = new_device_id();
             seen_sync_ids.insert(sync_id.clone());
-            let tracks: HashMap<String, i64> =
-                shareable_ids.iter().map(|id| (id.clone(), epoch)).collect();
-            let order_hash = playlist_order_hash(&shareable_ids);
+            let keys = frac_keys_n(None, None, shareable_ids.len());
+            let tracks: HashMap<String, TrackMeta> = shareable_ids
+                .into_iter()
+                .zip(keys)
+                .map(|(id, pos)| {
+                    (id, TrackMeta { added_at_ms: epoch, pos, pos_updated_at_ms: epoch })
+                })
+                .collect();
             ledger.playlists.insert(
                 sync_id.clone(),
                 PlaylistMeta {
                     local_id: Some(p.id),
                     meta_updated_at_ms: epoch,
                     meta_hash,
-                    order_updated_at_ms: epoch,
-                    order: shareable_ids,
-                    order_hash,
                     tracks,
                     removed_tracks: HashMap::new(),
                     deleted_at_ms: 0,
@@ -361,8 +509,6 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
             meta.local_id = None;
             meta.deleted_at_ms = epoch.max(prev.saturating_add(1)).max(1);
             meta.tracks.clear();
-            meta.order.clear();
-            meta.order_hash.clear();
             delta.playlists.insert(sync_id.clone());
         }
     }
@@ -374,7 +520,8 @@ pub(super) fn reconcile(db: &Db, ledger: &mut LibraryLedger, now: i64) -> Reconc
 }
 
 /// Merge an incoming playlist state into the local ledger entry using integrity-first,
-/// song-by-song tombstone rules. Returns `(merged, apply_meta, changed)`.
+/// song-by-song tombstone membership + per-track LWW fractional indexing.
+/// Returns `(merged, apply_meta, changed)`.
 fn merge_playlist_state(
     local: &PlaylistMeta,
     incoming: &IncomingPlaylist,
@@ -392,26 +539,34 @@ fn merge_playlist_state(
         apply_meta = true;
     }
 
-    if incoming.order_updated_at_ms > 0
-        && (incoming.order_updated_at_ms > local.order_updated_at_ms
-            || (incoming.order_updated_at_ms == local.order_updated_at_ms
-                && incoming.order_hash > local.order_hash))
-    {
-        merged.order_updated_at_ms = incoming.order_updated_at_ms;
-        merged.order = incoming.order.clone();
-        merged.order_hash = incoming.order_hash.clone();
-    }
-
-    for (vid, at_ms, _) in &incoming.tracks {
-        if *at_ms <= 0 || !video_id_ok(vid) {
+    for (vid, at_ms, pos, pos_at_ms, _) in &incoming.tracks {
+        if *at_ms <= 0 || *pos_at_ms <= 0 || !video_id_ok(vid) || !frac_key_ok(pos) {
             continue;
         }
         let local_rem = merged.removed_tracks.get(vid).copied().unwrap_or(0);
-        let local_add = merged.tracks.get(vid).copied().unwrap_or(0);
+        let local_add = merged.tracks.get(vid).map(|t| t.added_at_ms).unwrap_or(0);
         let accept = (local_add == 0 && local_rem == 0) || local_add > 0 || *at_ms >= local_rem;
         if accept {
-            merged.tracks.insert(vid.clone(), local_add.max(*at_ms));
             merged.removed_tracks.remove(vid);
+            if let Some(existing) = merged.tracks.get_mut(vid) {
+                existing.added_at_ms = existing.added_at_ms.max(*at_ms);
+                if *pos_at_ms > existing.pos_updated_at_ms
+                    || (*pos_at_ms == existing.pos_updated_at_ms
+                        && pos.as_str() > existing.pos.as_str())
+                {
+                    existing.pos = pos.clone();
+                    existing.pos_updated_at_ms = *pos_at_ms;
+                }
+            } else {
+                merged.tracks.insert(
+                    vid.clone(),
+                    TrackMeta {
+                        added_at_ms: *at_ms,
+                        pos: pos.clone(),
+                        pos_updated_at_ms: *pos_at_ms,
+                    },
+                );
+            }
         }
     }
 
@@ -419,7 +574,7 @@ fn merge_playlist_state(
         if *at_ms <= 0 || !video_id_ok(vid) {
             continue;
         }
-        let local_add = merged.tracks.get(vid).copied().unwrap_or(0);
+        let local_add = merged.tracks.get(vid).map(|t| t.added_at_ms).unwrap_or(0);
         let local_rem = merged.removed_tracks.get(vid).copied().unwrap_or(0);
         let apply_remove = if local_add > 0 { *at_ms > local_add } else { true };
         if apply_remove {
@@ -434,15 +589,10 @@ fn merge_playlist_state(
     if !playlist_is_alive(&merged) {
         merged.local_id = None;
         merged.tracks.clear();
-        merged.order.clear();
-        merged.order_hash.clear();
     }
 
     let state_changed = merged.meta_updated_at_ms != local.meta_updated_at_ms
         || merged.meta_hash != local.meta_hash
-        || merged.order_updated_at_ms != local.order_updated_at_ms
-        || merged.order != local.order
-        || merged.order_hash != local.order_hash
         || merged.tracks != local.tracks
         || merged.removed_tracks != local.removed_tracks
         || merged.deleted_at_ms != local.deleted_at_ms;
@@ -545,9 +695,17 @@ fn push_playlist_messages(db: &Db, sync_id: &str, meta: &PlaylistMeta, msgs: &mu
             .into_iter()
             .filter_map(|(_, json, _)| {
                 let s: innertube::SongItem = serde_json::from_str(&json).ok()?;
-                let at_ms = meta.tracks.get(&s.video_id).copied().filter(|t| *t > 0)?;
+                let t = meta.tracks.get(&s.video_id)?;
+                if t.added_at_ms <= 0 || t.pos_updated_at_ms <= 0 || !frac_key_ok(&t.pos) {
+                    return None;
+                }
                 let song = song_to_wire(&json)?;
-                Some(json!({ "at_ms": at_ms, "song": song }))
+                Some(json!({
+                    "at_ms": t.added_at_ms,
+                    "pos": t.pos,
+                    "pos_at_ms": t.pos_updated_at_ms,
+                    "song": song,
+                }))
             })
             .collect();
         if tracks.is_empty() {
@@ -557,8 +715,6 @@ fn push_playlist_messages(db: &Db, sync_id: &str, meta: &PlaylistMeta, msgs: &mu
                 "title": p.title,
                 "description": p.description,
                 "meta_updated_at_ms": meta.meta_updated_at_ms,
-                "order_updated_at_ms": meta.order_updated_at_ms,
-                "order": meta.order,
                 "updated_at_ms": updated_at_ms,
                 "deleted_at_ms": meta.deleted_at_ms,
                 "chunk": 0,
@@ -569,19 +725,13 @@ fn push_playlist_messages(db: &Db, sync_id: &str, meta: &PlaylistMeta, msgs: &mu
         } else {
             let total_chunks = tracks.len().div_ceil(PLAYLIST_CHUNK);
             for (chunk_idx, slice) in tracks.chunks(PLAYLIST_CHUNK).enumerate() {
-                let (order_field, rem_field) = if chunk_idx == 0 {
-                    (meta.order.as_slice(), removed_wire.as_slice())
-                } else {
-                    (&[][..], &[][..])
-                };
+                let rem_field = if chunk_idx == 0 { removed_wire.as_slice() } else { &[][..] };
                 msgs.push(json!({
                     "kind": "sync_library_playlist",
                     "sync_id": sync_id,
                     "title": p.title,
                     "description": p.description,
                     "meta_updated_at_ms": meta.meta_updated_at_ms,
-                    "order_updated_at_ms": meta.order_updated_at_ms,
-                    "order": order_field,
                     "updated_at_ms": updated_at_ms,
                     "deleted_at_ms": meta.deleted_at_ms,
                     "chunk": chunk_idx,
@@ -598,8 +748,6 @@ fn push_playlist_messages(db: &Db, sync_id: &str, meta: &PlaylistMeta, msgs: &mu
             "title": "",
             "description": "",
             "meta_updated_at_ms": meta.meta_updated_at_ms,
-            "order_updated_at_ms": meta.order_updated_at_ms,
-            "order": [],
             "updated_at_ms": updated_at_ms,
             "deleted_at_ms": meta.deleted_at_ms,
             "chunk": 0,
@@ -698,20 +846,6 @@ fn parse_removed_tracks(v: &Value) -> Vec<(String, i64)> {
             Some((id.to_string(), at_ms))
         })
         .collect()
-}
-
-fn parse_order(v: &Value) -> Vec<String> {
-    dedup_shareable_ids(
-        v.get("order")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                let id = entry.as_str()?.trim();
-                video_id_ok(id).then(|| id.to_string())
-            })
-            .collect(),
-    )
 }
 
 impl LinkSession {
@@ -935,12 +1069,9 @@ impl LinkSession {
         };
         let meta_updated_at_ms =
             a.get("meta_updated_at_ms").and_then(Value::as_i64).unwrap_or(0).max(0);
-        let order_updated_at_ms =
-            a.get("order_updated_at_ms").and_then(Value::as_i64).unwrap_or(0).max(0);
         let updated_at_ms = a.get("updated_at_ms").and_then(Value::as_i64).unwrap_or(0).max(0);
         let deleted_at_ms = a.get("deleted_at_ms").and_then(Value::as_i64).unwrap_or(0).max(0);
-        let remote_ts =
-            updated_at_ms.max(deleted_at_ms).max(meta_updated_at_ms).max(order_updated_at_ms);
+        let remote_ts = updated_at_ms.max(deleted_at_ms).max(meta_updated_at_ms);
         if remote_ts <= 0 {
             return;
         }
@@ -952,7 +1083,6 @@ impl LinkSession {
         let tracks = a.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
         let title = a.get("title").and_then(Value::as_str).unwrap_or("").to_string();
         let description = a.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-        let order = parse_order(a);
         let removed_tracks = parse_removed_tracks(a);
 
         let assembled = {
@@ -962,8 +1092,6 @@ impl LinkSession {
                     title,
                     description,
                     meta_updated_at_ms,
-                    order_updated_at_ms,
-                    order,
                     deleted_at_ms,
                     removed_tracks,
                     tracks,
@@ -982,8 +1110,6 @@ impl LinkSession {
                         title: title.clone(),
                         description: description.clone(),
                         meta_updated_at_ms,
-                        order_updated_at_ms,
-                        order: Vec::new(),
                         deleted_at_ms,
                         removed_tracks: Vec::new(),
                         chunks,
@@ -994,12 +1120,10 @@ impl LinkSession {
                     buf.chunks = chunks;
                 }
                 buf.meta_updated_at_ms = buf.meta_updated_at_ms.max(meta_updated_at_ms);
-                buf.order_updated_at_ms = buf.order_updated_at_ms.max(order_updated_at_ms);
                 buf.deleted_at_ms = buf.deleted_at_ms.max(deleted_at_ms);
                 if chunk == 0 {
                     buf.title = title;
                     buf.description = description;
-                    buf.order = order;
                     buf.removed_tracks = removed_tracks;
                 } else {
                     if buf.title.is_empty() && !title.is_empty() {
@@ -1007,9 +1131,6 @@ impl LinkSession {
                     }
                     if buf.description.is_empty() && !description.is_empty() {
                         buf.description = description;
-                    }
-                    if buf.order.is_empty() && !order.is_empty() {
-                        buf.order = order;
                     }
                     if buf.removed_tracks.is_empty() && !removed_tracks.is_empty() {
                         buf.removed_tracks = removed_tracks;
@@ -1023,8 +1144,6 @@ impl LinkSession {
                         done.title,
                         done.description,
                         done.meta_updated_at_ms,
-                        done.order_updated_at_ms,
-                        done.order,
                         done.deleted_at_ms,
                         done.removed_tracks,
                         all_tracks,
@@ -1039,8 +1158,6 @@ impl LinkSession {
             raw_title,
             description,
             meta_updated_at_ms,
-            order_updated_at_ms,
-            order,
             assembled_deleted_at_ms,
             removed_tracks,
             raw_tracks,
@@ -1063,13 +1180,22 @@ impl LinkSession {
 
             let clean_title = raw_title.trim();
             let final_title = if clean_title.is_empty() { "Synced playlist" } else { clean_title };
-            let parsed_tracks: Vec<(String, i64, String)> = raw_tracks
+            let parsed_tracks: Vec<(String, i64, String, i64, String)> = raw_tracks
                 .iter()
                 .filter_map(|entry| {
                     let at_ms = entry.get("at_ms")?.as_i64().filter(|t| *t > 0)?;
+                    let pos = entry.get("pos")?.as_str()?.trim();
+                    if !frac_key_ok(pos) {
+                        return None;
+                    }
+                    let pos_at_ms = entry
+                        .get("pos_at_ms")
+                        .and_then(Value::as_i64)
+                        .filter(|t| *t > 0)
+                        .unwrap_or(at_ms);
                     let song_val = entry.get("song")?;
                     let (id, json) = song_from_wire(song_val)?;
-                    Some((id, at_ms, json))
+                    Some((id, at_ms, pos.to_string(), pos_at_ms, json))
                 })
                 .collect();
 
@@ -1080,13 +1206,6 @@ impl LinkSession {
                 } else {
                     String::new()
                 },
-                order_updated_at_ms,
-                order_hash: if order_updated_at_ms > 0 {
-                    playlist_order_hash(&order)
-                } else {
-                    String::new()
-                },
-                order,
                 tracks: parsed_tracks,
                 removed_tracks,
                 deleted_at_ms: assembled_deleted_at_ms,
@@ -1116,7 +1235,7 @@ impl LinkSession {
                     (p.title.clone(), p.description.clone())
                 };
                 let mut song_map: HashMap<String, String> = HashMap::new();
-                for (vid, _, json) in &incoming.tracks {
+                for (vid, _, _, _, json) in &incoming.tracks {
                     song_map.entry(vid.clone()).or_insert_with(|| json.clone());
                 }
                 if let Some(lid) = local_meta.local_id {
@@ -1129,7 +1248,7 @@ impl LinkSession {
                         }
                     }
                 }
-                let ordered_ids = resolve_playlist_order(&merged.order, &merged.tracks);
+                let ordered_ids = resolve_playlist_order(&merged.tracks);
                 let ordered_songs: Vec<(String, String)> = ordered_ids
                     .into_iter()
                     .filter_map(|vid| {
@@ -1655,12 +1774,11 @@ mod tests {
     struct PlaylistState {
         alive: bool,
         meta_updated_at_ms: i64,
-        order_updated_at_ms: i64,
         deleted_at_ms: i64,
         title: String,
         description: String,
         shareable_ids: Vec<String>,
-        tracks: BTreeMap<String, i64>,
+        tracks: BTreeMap<String, TrackMeta>,
         removed_tracks: BTreeMap<String, i64>,
     }
 
@@ -1684,7 +1802,6 @@ mod tests {
                     PlaylistState {
                         alive: true,
                         meta_updated_at_ms: meta.meta_updated_at_ms,
-                        order_updated_at_ms: meta.order_updated_at_ms,
                         deleted_at_ms: meta.deleted_at_ms,
                         title: p.title,
                         description: p.description,
@@ -1699,7 +1816,6 @@ mod tests {
                     PlaylistState {
                         alive: false,
                         meta_updated_at_ms: meta.meta_updated_at_ms,
-                        order_updated_at_ms: meta.order_updated_at_ms,
                         deleted_at_ms: meta.deleted_at_ms,
                         title: String::new(),
                         description: String::new(),
@@ -1865,8 +1981,6 @@ mod tests {
                     "title": "Stale",
                     "description": "",
                     "meta_updated_at_ms": 1,
-                    "order_updated_at_ms": 1,
-                    "order": [],
                     "updated_at_ms": 1,
                     "deleted_at_ms": 0,
                     "chunk": 0,
@@ -1895,8 +2009,6 @@ mod tests {
                     "title": "Other",
                     "description": "",
                     "meta_updated_at_ms": now_ms() + 10_000,
-                    "order_updated_at_ms": now_ms() + 10_000,
-                    "order": [],
                     "updated_at_ms": now_ms() + 10_000,
                     "deleted_at_ms": 0,
                     "chunk": 0,
@@ -2059,13 +2171,11 @@ mod tests {
                                 "title": format!("Mix {i}"),
                                 "description": "partial",
                                 "meta_updated_at_ms": ts,
-                                "order_updated_at_ms": ts,
-                                "order": ["vid_p"],
                                 "updated_at_ms": ts,
                                 "deleted_at_ms": 0,
                                 "chunk": 0,
                                 "chunks": 2,
-                                "tracks": [{ "at_ms": ts, "song": { "id": "vid_p", "title": "P", "artists": [], "duration_s": 10, "video": false } }],
+                                "tracks": [{ "at_ms": ts, "pos": "V", "pos_at_ms": ts, "song": { "id": "vid_p", "title": "P", "artists": [], "duration_s": 10, "video": false } }],
                                 "removed_tracks": [],
                             }),
                         );
@@ -2079,8 +2189,6 @@ mod tests {
                                 "title": "",
                                 "description": "",
                                 "meta_updated_at_ms": 0,
-                                "order_updated_at_ms": 0,
-                                "order": [],
                                 "updated_at_ms": ts + 1,
                                 "deleted_at_ms": ts + 1,
                                 "chunk": 0,
@@ -2091,6 +2199,7 @@ mod tests {
                         );
                     } else {
                         let vid = format!("vid_{}", i % 5);
+                        let pos = frac_keys_n(None, None, 5)[(i % 5) as usize].clone();
                         link.on_sync(
                             "phoneA",
                             &json!({
@@ -2099,13 +2208,11 @@ mod tests {
                                 "title": format!("Mix {i}"),
                                 "description": "ok",
                                 "meta_updated_at_ms": ts,
-                                "order_updated_at_ms": ts,
-                                "order": [vid],
                                 "updated_at_ms": ts,
                                 "deleted_at_ms": 0,
                                 "chunk": 0,
                                 "chunks": 1,
-                                "tracks": [{ "at_ms": ts, "song": { "id": format!("vid_{}", i % 5), "title": "S", "artists": [], "duration_s": 60, "video": false } }],
+                                "tracks": [{ "at_ms": ts, "pos": pos, "pos_at_ms": ts, "song": { "id": vid, "title": "S", "artists": [], "duration_s": 60, "video": false } }],
                                 "removed_tracks": [],
                             }),
                         );
@@ -2269,19 +2376,16 @@ mod tests {
             local_id: Some(1),
             meta_updated_at_ms: 1000,
             meta_hash: playlist_meta_hash("T", ""),
-            order_updated_at_ms: 1000,
-            order: vec!["S1".into()],
-            order_hash: playlist_order_hash(&["S1".into()]),
-            tracks: HashMap::from([("S1".into(), 2000)]),
+            tracks: HashMap::from([(
+                "S1".into(),
+                TrackMeta { added_at_ms: 2000, pos: "V".into(), pos_updated_at_ms: 2000 },
+            )]),
             removed_tracks: HashMap::new(),
             deleted_at_ms: 0,
         };
         let mk_rm = |at: i64| IncomingPlaylist {
             meta_updated_at_ms: 0,
             meta_hash: String::new(),
-            order_updated_at_ms: 0,
-            order: Vec::new(),
-            order_hash: String::new(),
             tracks: Vec::new(),
             removed_tracks: vec![("S1".into(), at)],
             deleted_at_ms: 0,
@@ -2294,9 +2398,12 @@ mod tests {
     #[test]
     fn local_playlist_chunks_local_preservation_and_offline_cleanup() {
         let (link, _, _) = make_session();
-        let track = |id: &str, at: i64| {
+        let all_keys = frac_keys_n(None, None, 165);
+        let track = |id: &str, pos: &str, at: i64| {
             json!({
                 "at_ms": at,
+                "pos": pos,
+                "pos_at_ms": at,
                 "song": {
                     "id": id,
                     "title": id,
@@ -2309,10 +2416,9 @@ mod tests {
 
         // Out-of-order 2-chunk playlist arrives (chunk 1 before chunk 0).
         let chunk1_tracks: Vec<Value> =
-            (150..165).map(|i| track(&format!("vid_{i}"), 1000)).collect();
+            (150..165).map(|i| track(&format!("vid_{i}"), &all_keys[i], 1000)).collect();
         let chunk0_tracks: Vec<Value> =
-            (0..150).map(|i| track(&format!("vid_{i}"), 1000)).collect();
-        let all_ids: Vec<String> = (0..165).map(|i| format!("vid_{i}")).collect();
+            (0..150).map(|i| track(&format!("vid_{i}"), &all_keys[i], 1000)).collect();
         link.receive_library_playlist(
             "phoneA",
             &json!({
@@ -2321,8 +2427,6 @@ mod tests {
                 "title": "",
                 "description": "",
                 "meta_updated_at_ms": 1000,
-                "order_updated_at_ms": 1000,
-                "order": [],
                 "updated_at_ms": 1000,
                 "deleted_at_ms": 0,
                 "chunk": 1,
@@ -2341,8 +2445,6 @@ mod tests {
                 "title": "Big Mix",
                 "description": "165 songs",
                 "meta_updated_at_ms": 1000,
-                "order_updated_at_ms": 1000,
-                "order": all_ids,
                 "updated_at_ms": 1000,
                 "deleted_at_ms": 0,
                 "chunk": 0,
@@ -2369,8 +2471,6 @@ mod tests {
                 "title": "Big Mix v2",
                 "description": "updated",
                 "meta_updated_at_ms": 2000,
-                "order_updated_at_ms": 0,
-                "order": [],
                 "updated_at_ms": 2000,
                 "deleted_at_ms": 0,
                 "chunk": 0,
@@ -2394,8 +2494,6 @@ mod tests {
                     "title": "A",
                     "description": "",
                     "meta_updated_at_ms": 1000 + i,
-                    "order_updated_at_ms": 1000 + i,
-                    "order": [],
                     "updated_at_ms": 1000 + i,
                     "deleted_at_ms": 0,
                     "chunk": 0,
@@ -2414,8 +2512,6 @@ mod tests {
                 "title": "From B",
                 "description": "",
                 "meta_updated_at_ms": 5000,
-                "order_updated_at_ms": 5000,
-                "order": [],
                 "updated_at_ms": 5000,
                 "deleted_at_ms": 0,
                 "chunk": 0,
@@ -2630,7 +2726,193 @@ mod tests {
     fn cross_platform_playlist_fnv_vectors() {
         assert_eq!(playlist_meta_hash("Road trip", ""), "36ee1a38a7afa094");
         assert_eq!(playlist_meta_hash("Café Mix 🎵", "Música & chill — 2026"), "0babf7c3b3dcb44d");
-        assert_eq!(playlist_order_hash(&["vid_1".into(), "vid_2".into()]), "178be1227f38798a");
-        assert_eq!(playlist_order_hash(&["vid_2".into(), "vid_1".into()]), "64677131fa1caa82");
+    }
+
+    #[test]
+    fn cross_platform_fractional_indexing_vectors() {
+        assert_eq!(frac_between(None, None), "V");
+        assert_eq!(frac_between(None, Some("V")), "F");
+        assert_eq!(frac_between(Some("V"), None), "k");
+        assert_eq!(frac_between(Some("0"), Some("1")), "0V");
+        assert_eq!(frac_between(Some("a0V"), Some("a1")), "a0k");
+        assert_eq!(frac_between(Some("a"), Some("aV")), "aF");
+        assert_eq!(frac_keys_n(None, None, 0), Vec::<String>::new());
+        assert_eq!(frac_keys_n(None, None, 1), vec!["V"]);
+        assert_eq!(frac_keys_n(None, None, 3), vec!["F", "V", "k"]);
+        assert_eq!(frac_keys_n(None, None, 4), vec!["7", "F", "V", "k"]);
+        assert!(frac_key_ok("V"));
+        assert!(frac_key_ok("0V"));
+        assert!(!frac_key_ok(""));
+        assert!(!frac_key_ok("a0"));
+        assert!(!frac_key_ok("a-b"));
+        // Degenerate reversed bounds append safely after `before`.
+        let fallback = frac_between(Some("k"), Some("F"));
+        assert!(fallback.as_str() > "k");
+        assert!(frac_key_ok(&fallback));
+    }
+
+    #[test]
+    fn playlist_concurrent_independent_and_conflicting_reorders() {
+        let base = 1_765_200_000_000i64;
+        let keys = frac_keys_n(None, None, 4); // [S1, S2, S3, S4]
+        let mk_base = || PlaylistMeta {
+            local_id: Some(1),
+            meta_updated_at_ms: base,
+            meta_hash: playlist_meta_hash("Reorder", ""),
+            tracks: HashMap::from([
+                (
+                    "S1".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[0].clone(), pos_updated_at_ms: base },
+                ),
+                (
+                    "S2".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[1].clone(), pos_updated_at_ms: base },
+                ),
+                (
+                    "S3".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[2].clone(), pos_updated_at_ms: base },
+                ),
+                (
+                    "S4".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[3].clone(), pos_updated_at_ms: base },
+                ),
+            ]),
+            removed_tracks: HashMap::new(),
+            deleted_at_ms: 0,
+        };
+        let incoming_of = |m: &PlaylistMeta| IncomingPlaylist {
+            meta_updated_at_ms: m.meta_updated_at_ms,
+            meta_hash: m.meta_hash.clone(),
+            tracks: m
+                .tracks
+                .iter()
+                .map(|(k, t)| {
+                    (k.clone(), t.added_at_ms, t.pos.clone(), t.pos_updated_at_ms, String::new())
+                })
+                .collect(),
+            removed_tracks: m.removed_tracks.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+            deleted_at_ms: m.deleted_at_ms,
+        };
+
+        // 1. Independent moves: Device A moves S4 before S1; Device B moves S1 after S4.
+        let mut dev_a = mk_base();
+        let before_s1 = frac_between(None, Some(&keys[0]));
+        dev_a.tracks.get_mut("S4").unwrap().pos = before_s1;
+        dev_a.tracks.get_mut("S4").unwrap().pos_updated_at_ms = base + 1000;
+
+        let mut dev_b = mk_base();
+        let after_s4 = frac_between(Some(&keys[3]), None);
+        dev_b.tracks.get_mut("S1").unwrap().pos = after_s4;
+        dev_b.tracks.get_mut("S1").unwrap().pos_updated_at_ms = base + 2000;
+
+        let merged_ab = merge_playlist_state(&dev_a, &incoming_of(&dev_b)).0;
+        let merged_ba = merge_playlist_state(&dev_b, &incoming_of(&dev_a)).0;
+        assert_eq!(merged_ab.tracks, merged_ba.tracks);
+        assert_eq!(resolve_playlist_order(&merged_ab.tracks), vec!["S4", "S2", "S3", "S1"]);
+
+        // 2. Conflicting move of the same track S2: zero duplicates, newer pos_at_ms wins; tie -> higher pos.
+        let mut c1 = mk_base();
+        let pos_early = frac_between(None, Some(&keys[0]));
+        c1.tracks.get_mut("S2").unwrap().pos = pos_early;
+        c1.tracks.get_mut("S2").unwrap().pos_updated_at_ms = base + 1000;
+
+        let mut c2 = mk_base();
+        let pos_late = frac_between(Some(&keys[3]), None);
+        c2.tracks.get_mut("S2").unwrap().pos = pos_late.clone();
+        c2.tracks.get_mut("S2").unwrap().pos_updated_at_ms = base + 2000;
+
+        let mc1 = merge_playlist_state(&c1, &incoming_of(&c2)).0;
+        let mc2 = merge_playlist_state(&c2, &incoming_of(&c1)).0;
+        assert_eq!(mc1.tracks.len(), 4);
+        assert_eq!(mc1.tracks, mc2.tracks);
+        assert_eq!(mc1.tracks["S2"].pos, pos_late);
+
+        // Exact timestamp tie broken deterministically by pos ascending/lexicographical max.
+        let mut tie1 = mk_base();
+        let tie_lo = frac_between(None, Some(&keys[0]));
+        tie1.tracks.get_mut("S2").unwrap().pos = tie_lo;
+        tie1.tracks.get_mut("S2").unwrap().pos_updated_at_ms = base + 5000;
+
+        let mut tie2 = mk_base();
+        let tie_hi = frac_between(Some(&keys[3]), None);
+        tie2.tracks.get_mut("S2").unwrap().pos = tie_hi.clone();
+        tie2.tracks.get_mut("S2").unwrap().pos_updated_at_ms = base + 5000;
+
+        let mt1 = merge_playlist_state(&tie1, &incoming_of(&tie2)).0;
+        let mt2 = merge_playlist_state(&tie2, &incoming_of(&tie1)).0;
+        assert_eq!(mt1.tracks, mt2.tracks);
+        assert_eq!(mt1.tracks["S2"].pos, tie_hi);
+    }
+
+    #[test]
+    fn playlist_concurrent_arbitrary_position_inserts() {
+        let base = 1_765_200_000_000i64;
+        let keys = frac_keys_n(None, None, 2); // [A, B]
+        let mk_base = || PlaylistMeta {
+            local_id: Some(1),
+            meta_updated_at_ms: base,
+            meta_hash: playlist_meta_hash("Inserts", ""),
+            tracks: HashMap::from([
+                (
+                    "A".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[0].clone(), pos_updated_at_ms: base },
+                ),
+                (
+                    "B".into(),
+                    TrackMeta { added_at_ms: base, pos: keys[1].clone(), pos_updated_at_ms: base },
+                ),
+            ]),
+            removed_tracks: HashMap::new(),
+            deleted_at_ms: 0,
+        };
+        let incoming_of = |m: &PlaylistMeta| IncomingPlaylist {
+            meta_updated_at_ms: m.meta_updated_at_ms,
+            meta_hash: m.meta_hash.clone(),
+            tracks: m
+                .tracks
+                .iter()
+                .map(|(k, t)| {
+                    (k.clone(), t.added_at_ms, t.pos.clone(), t.pos_updated_at_ms, String::new())
+                })
+                .collect(),
+            removed_tracks: Vec::new(),
+            deleted_at_ms: 0,
+        };
+
+        // Device 1 inserts HEAD before A; Device 2 inserts MID between A & B; Device 3 inserts TAIL after B.
+        let mut p1 = mk_base();
+        p1.tracks.insert(
+            "HEAD".into(),
+            TrackMeta {
+                added_at_ms: base + 1000,
+                pos: frac_between(None, Some(&keys[0])),
+                pos_updated_at_ms: base + 1000,
+            },
+        );
+        let mut p2 = mk_base();
+        p2.tracks.insert(
+            "MID".into(),
+            TrackMeta {
+                added_at_ms: base + 2000,
+                pos: frac_between(Some(&keys[0]), Some(&keys[1])),
+                pos_updated_at_ms: base + 2000,
+            },
+        );
+        let mut p3 = mk_base();
+        p3.tracks.insert(
+            "TAIL".into(),
+            TrackMeta {
+                added_at_ms: base + 3000,
+                pos: frac_between(Some(&keys[1]), None),
+                pos_updated_at_ms: base + 3000,
+            },
+        );
+
+        let m12 = merge_playlist_state(&p1, &incoming_of(&p2)).0;
+        let m123 = merge_playlist_state(&m12, &incoming_of(&p3)).0;
+        let m32 = merge_playlist_state(&p3, &incoming_of(&p2)).0;
+        let m321 = merge_playlist_state(&m32, &incoming_of(&p1)).0;
+        assert_eq!(m123.tracks, m321.tracks);
+        assert_eq!(resolve_playlist_order(&m123.tracks), vec!["HEAD", "A", "MID", "B", "TAIL"]);
     }
 }
